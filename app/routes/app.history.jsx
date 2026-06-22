@@ -125,7 +125,8 @@ export const action = async ({ request }) => {
         const productLevelFields = ["title", "vendor", "productType", "status", "tags", "templateSuffix", "handle"];
         const variantLevelFields = ["price", "compareAtPrice", "sku", "barcode", "weight", "taxable", "cost", "tracked"];
         const productLevelRecs = recs.filter(r => productLevelFields.includes(r.changeType));
-        const variantLevelRecs = recs.filter(r => variantLevelFields.includes(r.changeType) || !productLevelFields.includes(r.changeType));
+        const inventoryQuantityRecs = recs.filter(r => r.changeType === "inventoryQuantity");
+        const variantLevelRecs = recs.filter(r => (variantLevelFields.includes(r.changeType) || !productLevelFields.includes(r.changeType)) && r.changeType !== "inventoryQuantity");
 
         // Revert product-level changes (title, vendor, tags, etc.)
         if (productLevelRecs.length > 0) {
@@ -242,6 +243,35 @@ export const action = async ({ request }) => {
                   bulkEditName: `Undo: ${rec.bulkEditName || "Bulk Edit"}`,
                 },
               });
+            }
+          }
+        }
+
+        // Revert inventory quantity changes
+        if (inventoryQuantityRecs.length > 0) {
+          const locResp = await admin.graphql(`#graphql
+            query { locations(first: 1) { edges { node { id } } } }`);
+          const locData = await locResp.json();
+          const locationId = locData.data?.locations?.edges?.[0]?.node?.id;
+          if (locationId) {
+            for (const rec of inventoryQuantityRecs) {
+              try {
+                const variantResp = await admin.graphql(`#graphql
+                  query ($id: ID!) { productVariant(id: $id) { inventoryItem { id } } }`,
+                  { variables: { id: rec.variantId } });
+                const variantData = await variantResp.json();
+                const inventoryItemId = variantData.data?.productVariant?.inventoryItem?.id;
+                if (inventoryItemId) {
+                  await admin.graphql(`#graphql
+                    mutation inventorySetQuantities($input: InventorySetQuantitiesInput!) {
+                      inventorySetQuantities(input: $input) { userErrors { field message } }
+                    }`, { variables: { input: { name: "available", reason: "correction", quantities: [{ inventoryItemId, locationId, quantity: parseInt(rec.oldPrice, 10) }], ignoreCompareQuantity: true } } });
+                  successCount++;
+                  await prisma.priceHistory.create({
+                    data: { shop, productId: rec.productId, variantId: rec.variantId, productTitle: rec.productTitle, variantTitle: rec.variantTitle, oldPrice: rec.newPrice, newPrice: rec.oldPrice, changeType: "revert", changeSource: "manual_revert", bulkEditName: `Undo: ${rec.bulkEditName || "Bulk Edit"}` },
+                  });
+                }
+              } catch (e) { errorCount++; }
             }
           }
         }

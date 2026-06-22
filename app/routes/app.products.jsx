@@ -236,7 +236,7 @@ export default function Products() {
   return (
     <s-page heading="Products">
       <s-button slot="primary-action" onClick={() => navigate("/app/bulk-edit")}>
-        Bulk Edit Prices
+        Bulk Edit
       </s-button>
 
       <s-section>

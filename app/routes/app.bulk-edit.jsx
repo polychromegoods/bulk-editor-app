@@ -268,6 +268,7 @@ export const action = async ({ request }) => {
         // Separate product-level, variant-level, and metafield changes
         const metafieldChanges = productChanges.filter(c => c.field.startsWith("metafield::"));
         const productLevelChanges = productChanges.filter(c => ["title", "handle", "vendor", "productType", "status", "tags", "templateSuffix"].includes(c.field));
+        const inventoryQuantityChanges = productChanges.filter(c => c.field === "inventoryQuantity");
         const variantLevelChanges = productChanges.filter(c => ["price", "compareAtPrice", "sku", "barcode", "weight", "taxable", "tracked"].includes(c.field));
 
         // Apply metafield changes via metafieldsSet
@@ -493,6 +494,95 @@ export const action = async ({ request }) => {
             }
           }
         }
+
+        // Apply inventory quantity changes via inventorySetQuantities
+        if (inventoryQuantityChanges.length > 0) {
+          // First, get the primary location
+          const locResp = await admin.graphql(`#graphql
+            query { locations(first: 1) { edges { node { id } } } }`);
+          const locData = await locResp.json();
+          const locationId = locData.data?.locations?.edges?.[0]?.node?.id;
+
+          if (!locationId) {
+            errorCount += inventoryQuantityChanges.length;
+            errors.push({ product: productChanges[0]?.productTitle, errors: ["Could not find store location for inventory update"] });
+          } else {
+            for (const change of inventoryQuantityChanges) {
+              try {
+                // Get the inventory item ID from the variant
+                const variantResp = await admin.graphql(`#graphql
+                  query ($id: ID!) {
+                    productVariant(id: $id) { inventoryItem { id } }
+                  }`, { variables: { id: change.variantId } });
+                const variantData = await variantResp.json();
+                const inventoryItemId = variantData.data?.productVariant?.inventoryItem?.id;
+
+                if (!inventoryItemId) {
+                  errorCount++;
+                  errors.push({ product: change.productTitle, errors: ["Could not find inventory item for variant"] });
+                  continue;
+                }
+
+                const setQtyMutation = `#graphql
+                  mutation inventorySetQuantities($input: InventorySetQuantitiesInput!) {
+                    inventorySetQuantities(input: $input) {
+                      inventoryAdjustmentGroup { createdAt reason }
+                      userErrors { field message }
+                    }
+                  }`;
+
+                const setResult = await admin.graphql(setQtyMutation, {
+                  variables: {
+                    input: {
+                      name: "available",
+                      reason: "correction",
+                      quantities: [{
+                        inventoryItemId,
+                        locationId,
+                        quantity: parseInt(change.newValue, 10),
+                      }],
+                      ignoreCompareQuantity: true,
+                    },
+                  },
+                });
+                const setResultData = await setResult.json();
+                const setErrors = setResultData.data?.inventorySetQuantities?.userErrors || [];
+
+                if (setErrors.length > 0) {
+                  errorCount++;
+                  errors.push({ product: change.productTitle, errors: setErrors.map(e => e.message) });
+                  historyRecords.push({
+                    shop: session.shop,
+                    productId: change.productId,
+                    variantId: change.variantId,
+                    productTitle: change.productTitle,
+                    variantTitle: change.variantTitle || null,
+                    oldPrice: change.oldValue,
+                    newPrice: setErrors.map(e => e.message).join("; "),
+                    changeType: "inventoryQuantity",
+                    changeSource: "bulk_edit_failed",
+                  });
+                } else {
+                  successCount++;
+                  historyRecords.push({
+                    shop: session.shop,
+                    productId: change.productId,
+                    variantId: change.variantId,
+                    productTitle: change.productTitle,
+                    variantTitle: change.variantTitle || null,
+                    oldPrice: change.oldValue,
+                    newPrice: change.newValue,
+                    changeType: "inventoryQuantity",
+                    changeSource: "bulk_edit",
+                  });
+                }
+              } catch (invErr) {
+                errorCount++;
+                errors.push({ product: change.productTitle, errors: [invErr.message || "Inventory update failed"] });
+              }
+            }
+          }
+        }
       } catch (err) {
         errorCount += productChanges.length;
         errors.push({ product: productChanges[0]?.productTitle, errors: [err.message || "Unknown error"] });
@@ -651,7 +741,8 @@ export const action = async ({ request }) => {
       try {
         const metafieldChanges = productChanges.filter(c => c.field.startsWith("metafield::"));
         const productLevelChanges = productChanges.filter(c => ["title", "handle", "vendor", "productType", "status", "tags", "templateSuffix"].includes(c.field));
-        const variantLevelChanges = productChanges.filter(c => !c.field.startsWith("metafield::") && !["title", "handle", "vendor", "productType", "status", "tags", "templateSuffix"].includes(c.field));
+        const inventoryQuantityChanges = productChanges.filter(c => c.field === "inventoryQuantity");
+        const variantLevelChanges = productChanges.filter(c => !c.field.startsWith("metafield::") && !["title", "handle", "vendor", "productType", "status", "tags", "templateSuffix", "inventoryQuantity"].includes(c.field));
 
         // Revert metafield changes
         if (metafieldChanges.length > 0) {
@@ -713,6 +804,32 @@ export const action = async ({ request }) => {
             }`, { variables: { productId, variants } });
           successCount += variantLevelChanges.length;
         }
+
+        // Revert inventory quantity changes
+        if (inventoryQuantityChanges.length > 0) {
+          const locResp = await admin.graphql(`#graphql
+            query { locations(first: 1) { edges { node { id } } } }`);
+          const locData = await locResp.json();
+          const locationId = locData.data?.locations?.edges?.[0]?.node?.id;
+          if (locationId) {
+            for (const change of inventoryQuantityChanges) {
+              try {
+                const variantResp = await admin.graphql(`#graphql
+                  query ($id: ID!) { productVariant(id: $id) { inventoryItem { id } } }`,
+                  { variables: { id: change.variantId } });
+                const variantData = await variantResp.json();
+                const inventoryItemId = variantData.data?.productVariant?.inventoryItem?.id;
+                if (inventoryItemId) {
+                  await admin.graphql(`#graphql
+                    mutation inventorySetQuantities($input: InventorySetQuantitiesInput!) {
+                      inventorySetQuantities(input: $input) { userErrors { field message } }
+                    }`, { variables: { input: { name: "available", reason: "correction", quantities: [{ inventoryItemId, locationId, quantity: parseInt(change.oldValue, 10) }], ignoreCompareQuantity: true } } });
+                  successCount++;
+                }
+              } catch (e) { errorCount++; }
+            }
+          }
+        }
       } catch (err) {
         errorCount += productChanges.length;
       }
@@ -737,7 +854,8 @@ const BASE_EDITABLE_FIELDS = [
   { value: "sku", label: "SKU", icon: "🔢", category: "text", level: "variant", accessor: (v) => v.sku || "" },
   { value: "barcode", label: "Barcode", icon: "📊", category: "text", level: "variant", accessor: (v) => v.barcode || "" },
   { value: "weight", label: "Weight", icon: "⚖️", category: "numeric", level: "variant", accessor: (v) => { const w = v.inventoryItem?.measurement?.weight?.value; return w != null ? String(w) : "0"; } },
-  { value: "tracked", label: "Inventory Tracked", icon: "📦", category: "select", level: "variant", accessor: (v) => v.inventoryItem?.tracked ? "true" : "false", options: ["true", "false"] },
+  { value: "inventoryQuantity", label: "Inventory Quantity", icon: "📦", category: "numeric", level: "variant", accessor: (v) => String(v.inventoryQuantity ?? 0) },
+  { value: "tracked", label: "Inventory Tracked", icon: "☑️", category: "select", level: "variant", accessor: (v) => v.inventoryItem?.tracked ? "true" : "false", options: ["true", "false"] },
   // Text (product-level)
   { value: "title", label: "Title", icon: "📝", category: "text", level: "product", accessor: null },
   { value: "handle", label: "Handle (URL)", icon: "🔗", category: "text", level: "product", accessor: null },
@@ -1787,6 +1905,7 @@ export default function BulkEdit() {
   const formatValue = (fieldValue, val) => {
     const f = getFieldDef(fieldValue, allFields);
     if (!f) return val || "(empty)";
+    if (fieldValue === "tracked") return val === "true" ? "✓ Tracked" : "✗ Not tracked";
     if (f.category === "numeric") {
       const priceFields = ["price", "compareAtPrice", "cost"];
       if (priceFields.includes(fieldValue)) return `$${val}`;
@@ -2190,6 +2309,8 @@ export default function BulkEdit() {
                             <option value="sku">SKU</option>
                             <option value="barcode">Barcode</option>
                             <option value="weight">Weight</option>
+                            <option value="inventoryQuantity">Inventory Quantity</option>
+                            <option value="tracked">Inventory Tracked</option>
                           </optgroup>
                           <optgroup label="Product Fields">
                             <option value="title">Title</option>
@@ -2233,7 +2354,7 @@ export default function BulkEdit() {
                         {isSelect ? (
                           <select value={mod.value} onChange={(e) => { updateMod(mod.id, "value", e.target.value); setActivePreset(null); }} style={styles.select}>
                             <option value="">Select...</option>
-                            {(fieldDef.options || []).map(o => <option key={o} value={o}>{o}</option>)}
+                            {(fieldDef.options || []).map(o => <option key={o} value={o}>{mod.field === "tracked" ? (o === "true" ? "✓ Track quantity" : "✗ Don't track quantity") : o}</option>)}
                           </select>
                         ) : (
                           <input
