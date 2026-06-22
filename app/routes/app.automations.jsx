@@ -31,6 +31,7 @@ export const loader = async ({ request }) => {
               productType
               vendor
               tags
+              templateSuffix
               featuredMedia {
                 preview {
                   image {
@@ -179,6 +180,7 @@ const EDITABLE_FIELDS = [
   { value: "productType", label: "Product Type", icon: "📂", category: "text", level: "product", accessor: null },
   { value: "tags", label: "Tags", icon: "🏷️", category: "tags", level: "product", accessor: null },
   { value: "status", label: "Status", icon: "🔄", category: "select", level: "product", accessor: null, options: ["ACTIVE", "DRAFT", "ARCHIVED"] },
+  { value: "templateSuffix", label: "Product Template", icon: "📄", category: "text", level: "product", accessor: null },
 ];
 
 const NUMERIC_CHANGE_TYPES = [
@@ -229,6 +231,7 @@ const FILTER_FIELDS = [
   { value: "price", label: "Price", type: "number" },
   { value: "compareAtPrice", label: "Compare-at Price", type: "number" },
   { value: "inventoryQuantity", label: "Inventory", type: "number" },
+  { value: "templateSuffix", label: "Product Template", type: "text" },
 ];
 
 function getOperatorsForField(fieldValue) {

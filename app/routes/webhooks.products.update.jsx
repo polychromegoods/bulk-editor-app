@@ -25,6 +25,7 @@ export const action = async ({ request }) => {
       productType: payload.product_type || "",
       status: (payload.status || "active").toUpperCase(),
       tags: (payload.tags || "").split(",").map((t) => t.trim()).filter(Boolean),
+      templateSuffix: payload.template_suffix || "",
       variants: {
         edges: (payload.variants || []).map((v) => ({
           node: {
@@ -166,6 +167,7 @@ const EDITABLE_FIELDS = [
   { value: "productType", label: "Product Type", category: "text", level: "product", accessor: null },
   { value: "tags", label: "Tags", category: "tags", level: "product", accessor: null },
   { value: "status", label: "Status", category: "select", level: "product", accessor: null, options: ["ACTIVE","DRAFT","ARCHIVED"] },
+  { value: "templateSuffix", label: "Product Template", category: "text", level: "product", accessor: null },
 ];
 function getFieldDef(f) { return EDITABLE_FIELDS.find((e) => e.value === f); }
 
