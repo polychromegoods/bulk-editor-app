@@ -1272,6 +1272,8 @@ export default function BulkEdit() {
   // Step 1 state
   const [filterRules, setFilterRules] = useState([{ id: 1, field: "title", operator: "contains", value: "", value2: "" }]);
   const [selectedIds, setSelectedIds] = useState(new Set());
+  const [excludedVariantIds, setExcludedVariantIds] = useState(new Set()); // variants to skip when variant filter is active
+  const [expandedProducts, setExpandedProducts] = useState(new Set()); // products showing variant list
   const [isSearching, setIsSearching] = useState(false);
   const [serverFilteredProducts, setServerFilteredProducts] = useState(null);
   const searchFetcher = useFetcher();
@@ -1506,12 +1508,73 @@ export default function BulkEdit() {
   }, [products, filterRules, serverFilteredProducts]);
 
   const selected = useMemo(() => filtered.filter((p) => selectedIds.has(p.id)), [filtered, selectedIds]);
-  const totalVariants = useMemo(() => selected.reduce((s, p) => s + (p.variants?.edges?.length || 0), 0), [selected]);
+
+  // Detect if a variant title filter is active
+  const variantTitleFilter = useMemo(() => {
+    return filterRules.find(r => r.field === "variantTitle" && r.value && !["is_empty", "is_not_empty"].includes(r.operator));
+  }, [filterRules]);
+
+  // Helper: check if a single variant matches the active variant title filter
+  const variantMatchesFilter = useCallback((variantTitle) => {
+    if (!variantTitleFilter) return true;
+    const vNorm = (variantTitle || "").toLowerCase().replace(/\s+/g, "");
+    const rvNorm = String(variantTitleFilter.value || "").toLowerCase().replace(/\s+/g, "");
+    switch (variantTitleFilter.operator) {
+      case "contains": return vNorm.includes(rvNorm);
+      case "not_contains": return !vNorm.includes(rvNorm);
+      case "equals": return vNorm === rvNorm;
+      case "not_equals": return vNorm !== rvNorm;
+      case "starts_with": return vNorm.startsWith(rvNorm);
+      case "ends_with": return vNorm.endsWith(rvNorm);
+      default: return true;
+    }
+  }, [variantTitleFilter]);
+
+  // Count only included variants (not excluded)
+  const totalVariants = useMemo(() => {
+    return selected.reduce((s, p) => {
+      const variants = p.variants?.edges || [];
+      return s + variants.filter(e => !excludedVariantIds.has(e.node.id)).length;
+    }, 0);
+  }, [selected, excludedVariantIds]);
+
+  // Auto-exclude non-matching variants when variant title filter changes
+  useEffect(() => {
+    if (!variantTitleFilter) {
+      setExcludedVariantIds(new Set());
+      return;
+    }
+    const newExcluded = new Set();
+    for (const product of filtered) {
+      for (const edge of product.variants?.edges || []) {
+        if (!variantMatchesFilter(edge.node.title)) {
+          newExcluded.add(edge.node.id);
+        }
+      }
+    }
+    setExcludedVariantIds(newExcluded);
+  }, [variantTitleFilter, filtered, variantMatchesFilter]);
 
   const toggleProduct = (id) => {
     setSelectedIds((prev) => {
       const next = new Set(prev);
       next.has(id) ? next.delete(id) : next.add(id);
+      return next;
+    });
+  };
+
+  const toggleVariant = (variantId) => {
+    setExcludedVariantIds((prev) => {
+      const next = new Set(prev);
+      next.has(variantId) ? next.delete(variantId) : next.add(variantId);
+      return next;
+    });
+  };
+
+  const toggleExpandProduct = (productId) => {
+    setExpandedProducts((prev) => {
+      const next = new Set(prev);
+      next.has(productId) ? next.delete(productId) : next.add(productId);
       return next;
     });
   };
@@ -1771,6 +1834,8 @@ export default function BulkEdit() {
         } else {
           for (const edge of product.variants?.edges || []) {
             const variant = edge.node;
+            // Skip excluded variants (from variant title filter)
+            if (excludedVariantIds.has(variant.id)) continue;
             const cur = fieldDef.accessor ? fieldDef.accessor(variant) : "";
             const nv = calcValue(cur || (fieldDef.category === "numeric" ? "0" : ""), mod);
             if (nv === null) continue;
@@ -1800,7 +1865,7 @@ export default function BulkEdit() {
       if (examples.length >= 10) break;
     }
     return examples;
-  }, [selected, modifications, allFields]);
+  }, [selected, modifications, allFields, excludedVariantIds]);
 
   // ── Execution ──
   const handleExecute = () => setShowConfirmDialog(true);
@@ -1828,6 +1893,8 @@ export default function BulkEdit() {
         } else {
           for (const edge of product.variants?.edges || []) {
             const variant = edge.node;
+            // Skip excluded variants (from variant title filter)
+            if (excludedVariantIds.has(variant.id)) continue;
             const cur = fieldDef.accessor ? fieldDef.accessor(variant) : "";
             const nv = calcValue(cur || (fieldDef.category === "numeric" ? "0" : ""), mod);
             if (nv === null) continue;
@@ -2177,37 +2244,73 @@ export default function BulkEdit() {
             </s-box>
           )}
 
+          {/* Variant filter info banner */}
+          {variantTitleFilter && (
+            <div style={{ padding: "8px 14px", backgroundColor: "#f0f5ff", border: "1px solid #c4d7f2", borderRadius: "8px", marginBottom: "8px", fontSize: "12px", color: "#1a3a6b" }}>
+              🎯 Variant filter active — only matching variants will be edited. Click a product to expand and see/toggle individual variants.
+            </div>
+          )}
+
           {/* Product list */}
           <div style={{ maxHeight: "520px", overflowY: "auto", overflowX: "hidden", border: "1px solid #e1e3e5", borderRadius: "10px" }}>
             {filtered.map((product) => {
               const sel = selectedIds.has(product.id);
               const variants = product.variants?.edges || [];
               const vc = variants.length;
+              const includedVc = variants.filter(e => !excludedVariantIds.has(e.node.id)).length;
               const img = product.featuredMedia?.preview?.image?.url;
               const priceDisplay = vc === 1
                 ? `$${variants[0]?.node.price}`
                 : `$${variants[0]?.node.price} – $${variants[variants.length - 1]?.node.price}`;
+              const isExpanded = expandedProducts.has(product.id);
               return (
-                <div key={product.id} style={styles.productRow(sel)} onClick={() => toggleProduct(product.id)}>
-                  <input type="checkbox" checked={sel} readOnly style={{ width: "18px", height: "18px", cursor: "pointer", flexShrink: 0 }} />
-                  {img ? (
-                    <img src={img} alt="" style={{ width: "36px", height: "36px", borderRadius: "6px", objectFit: "cover", flexShrink: 0, border: "1px solid #e1e3e5" }} />
-                  ) : (
-                    <div style={{ width: "36px", height: "36px", borderRadius: "6px", backgroundColor: "#f1f2f3", flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "center", fontSize: "16px", color: "#babec3" }}>📦</div>
-                  )}
-                  <div style={{ flex: 1, minWidth: 0, overflow: "hidden" }}>
-                    <div style={{ fontWeight: 600, fontSize: "13px", color: "#202223", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{product.title}</div>
-                    <div style={{ fontSize: "11px", color: "#637381", display: "flex", gap: "6px", flexWrap: "wrap", marginTop: "2px" }}>
-                      <span>{vc} variant{vc !== 1 ? "s" : ""}</span>
-                      {product.vendor && <span>· {product.vendor}</span>}
+                <div key={product.id}>
+                  <div style={styles.productRow(sel)} onClick={() => { toggleProduct(product.id); if (variantTitleFilter && vc > 1) toggleExpandProduct(product.id); }}>
+                    <input type="checkbox" checked={sel} readOnly style={{ width: "18px", height: "18px", cursor: "pointer", flexShrink: 0 }} />
+                    {img ? (
+                      <img src={img} alt="" style={{ width: "36px", height: "36px", borderRadius: "6px", objectFit: "cover", flexShrink: 0, border: "1px solid #e1e3e5" }} />
+                    ) : (
+                      <div style={{ width: "36px", height: "36px", borderRadius: "6px", backgroundColor: "#f1f2f3", flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "center", fontSize: "16px", color: "#babec3" }}>📦</div>
+                    )}
+                    <div style={{ flex: 1, minWidth: 0, overflow: "hidden" }}>
+                      <div style={{ fontWeight: 600, fontSize: "13px", color: "#202223", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{product.title}</div>
+                      <div style={{ fontSize: "11px", color: "#637381", display: "flex", gap: "6px", flexWrap: "wrap", marginTop: "2px" }}>
+                        {variantTitleFilter ? (
+                          <span style={{ color: includedVc === vc ? "#637381" : "#2c6ecb" }}>{includedVc}/{vc} variant{vc !== 1 ? "s" : ""} selected</span>
+                        ) : (
+                          <span>{vc} variant{vc !== 1 ? "s" : ""}</span>
+                        )}
+                        {product.vendor && <span>· {product.vendor}</span>}
+                      </div>
                     </div>
+                    <div style={{ textAlign: "right", flexShrink: 0, minWidth: "80px" }}>
+                      <div style={{ fontWeight: 600, fontSize: "12px", color: "#202223", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", maxWidth: "120px", marginLeft: "auto" }}>{priceDisplay}</div>
+                      <span style={styles.badge(product.status === "ACTIVE" ? "success" : product.status === "DRAFT" ? "warning" : "default")}>
+                        {product.status.charAt(0) + product.status.slice(1).toLowerCase()}
+                      </span>
+                    </div>
+                    {variantTitleFilter && vc > 1 && (
+                      <span style={{ fontSize: "16px", color: "#637381", flexShrink: 0 }}>{isExpanded ? "▾" : "▸"}</span>
+                    )}
                   </div>
-                  <div style={{ textAlign: "right", flexShrink: 0, minWidth: "80px" }}>
-                    <div style={{ fontWeight: 600, fontSize: "12px", color: "#202223", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", maxWidth: "120px", marginLeft: "auto" }}>{priceDisplay}</div>
-                    <span style={styles.badge(product.status === "ACTIVE" ? "success" : product.status === "DRAFT" ? "warning" : "default")}>
-                      {product.status.charAt(0) + product.status.slice(1).toLowerCase()}
-                    </span>
-                  </div>
+                  {/* Expandable variant list when variant filter is active */}
+                  {variantTitleFilter && isExpanded && sel && (
+                    <div style={{ paddingLeft: "54px", paddingRight: "12px", paddingBottom: "8px", backgroundColor: sel ? "#f8fafe" : "#fff" }}>
+                      {variants.map((edge) => {
+                        const v = edge.node;
+                        const matches = variantMatchesFilter(v.title);
+                        const included = !excludedVariantIds.has(v.id);
+                        return (
+                          <div key={v.id} style={{ display: "flex", alignItems: "center", gap: "8px", padding: "4px 8px", borderRadius: "6px", backgroundColor: included ? "#eef6ff" : "#f9fafb", marginBottom: "3px", opacity: included ? 1 : 0.6 }} onClick={(e) => { e.stopPropagation(); toggleVariant(v.id); }}>
+                            <input type="checkbox" checked={included} readOnly style={{ width: "14px", height: "14px", cursor: "pointer" }} />
+                            <span style={{ fontSize: "12px", fontWeight: included ? 600 : 400, color: included ? "#202223" : "#637381" }}>{v.title}</span>
+                            <span style={{ fontSize: "11px", color: "#637381", marginLeft: "auto" }}>${v.price}</span>
+                            {matches && <span style={{ fontSize: "10px", color: "#2c6ecb" }}>match</span>}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               );
             })}
