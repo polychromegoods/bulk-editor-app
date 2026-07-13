@@ -1098,9 +1098,32 @@ function evaluateFilter(product, rule) {
       case "templateSuffix":
         value = product.templateSuffix || "";
         break;
-      case "variantTitle":
-        value = (product.variants?.edges || []).map(e => e.node?.title || "").join(", ");
-        break;
+      case "variantTitle": {
+        // Check each variant title individually (not joined) for proper matching
+        const variantTitles = (product.variants?.edges || []).map(e => e.node?.title || "");
+        const rvNorm = String(rule.value || "").toLowerCase().replace(/\s+/g, "");
+        const rv2Norm = String(rule.value2 || "").toLowerCase().replace(/\s+/g, "");
+        switch (rule.operator) {
+          case "contains":
+            return variantTitles.some(t => t.toLowerCase().replace(/\s+/g, "").includes(rvNorm));
+          case "not_contains":
+            return !variantTitles.some(t => t.toLowerCase().replace(/\s+/g, "").includes(rvNorm));
+          case "equals":
+            return variantTitles.some(t => t.toLowerCase().replace(/\s+/g, "") === rvNorm);
+          case "not_equals":
+            return !variantTitles.some(t => t.toLowerCase().replace(/\s+/g, "") === rvNorm);
+          case "starts_with":
+            return variantTitles.some(t => t.toLowerCase().replace(/\s+/g, "").startsWith(rvNorm));
+          case "ends_with":
+            return variantTitles.some(t => t.toLowerCase().replace(/\s+/g, "").endsWith(rvNorm));
+          case "is_empty":
+            return variantTitles.every(t => !t || t === "Default Title");
+          case "is_not_empty":
+            return variantTitles.some(t => t && t !== "Default Title");
+          default:
+            return true;
+        }
+      }
       case "tags":
         value = (product.tags || []).join(", ");
         break;
