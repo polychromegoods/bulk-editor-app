@@ -1764,6 +1764,8 @@ export default function BulkEdit() {
           // Variant-level field — one change per variant
           for (const edge of product.variants?.edges || []) {
             const variant = edge.node;
+            // Skip excluded variants (from variant title filter)
+            if (excludedVariantIds.has(variant.id)) continue;
             const cur = fieldDef.accessor ? fieldDef.accessor(variant) : "";
             if (!cur && mod.type !== "exact" && mod.type !== "set" && fieldDef.category === "numeric") continue;
 
@@ -1805,7 +1807,7 @@ export default function BulkEdit() {
       }
     }
     return result;
-  }, [step, selected, modifications, allFields]);
+  }, [step, selected, modifications, allFields, excludedVariantIds]);
 
   const canConfigure = selectedIds.size > 0;
   const canPreview = canConfigure && modifications.length > 0 && modifications.every((m) => m.value);
