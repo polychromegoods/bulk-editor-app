@@ -4,6 +4,8 @@ import { useAppBridge } from "@shopify/app-bridge-react";
 import { boundary } from "@shopify/shopify-app-react-router/server";
 import { authenticate } from "../shopify.server";
 import prisma from "../db.server";
+import { VARIANT_TITLE_FIELD, parseVariantTitle, titleFromOptions, variantUpdateErrors } from "../lib/variant-title";
+import { prepareVariantTitleChanges, verifyVariantTitleChanges } from "../lib/variant-title.server";
 
 export const loader = async ({ request }) => {
   const { admin, session } = await authenticate.admin(request);
@@ -30,6 +32,7 @@ export const loader = async ({ request }) => {
               edges {
                 node {
                   id title price compareAtPrice sku barcode inventoryQuantity
+                  selectedOptions { name value }
                   inventoryItem { id tracked measurement { weight { value unit } } }
                 }
               }
@@ -57,6 +60,7 @@ export const loader = async ({ request }) => {
               edges {
                 node {
                   id title price compareAtPrice sku barcode inventoryQuantity
+                  selectedOptions { name value }
                   inventoryItem { id tracked }
                 }
               }
@@ -269,7 +273,11 @@ export const action = async ({ request }) => {
         const metafieldChanges = productChanges.filter(c => c.field.startsWith("metafield::"));
         const productLevelChanges = productChanges.filter(c => ["title", "handle", "vendor", "productType", "status", "tags", "templateSuffix"].includes(c.field));
         const inventoryQuantityChanges = productChanges.filter(c => c.field === "inventoryQuantity");
-        const variantLevelChanges = productChanges.filter(c => ["price", "compareAtPrice", "sku", "barcode", "weight", "taxable", "tracked"].includes(c.field));
+        const variantLevelChanges = productChanges.filter(c => ["variantTitle", "price", "compareAtPrice", "sku", "barcode", "weight", "taxable", "tracked"].includes(c.field));
+        // Validate title edits against fresh options and ALL siblings before any
+        // write for this product. Never rename unselected variants or option names.
+        const titlePlans = await prepareVariantTitleChanges(admin, productId,
+          variantLevelChanges.filter(change => change.field === "variantTitle"));
 
         // Apply metafield changes via metafieldsSet
         if (metafieldChanges.length > 0) {
@@ -429,6 +437,7 @@ export const action = async ({ request }) => {
             else if (change.field === "compareAtPrice") v.compareAtPrice = change.newValue;
             else if (change.field === "sku") v.sku = change.newValue;
             else if (change.field === "barcode") v.barcode = change.newValue;
+            else if (change.field === "variantTitle") Object.assign(v, titlePlans.get(change.variantId).input);
             else if (change.field === "weight") {
               v.inventoryItem = v.inventoryItem || {};
               v.inventoryItem.measurement = v.inventoryItem.measurement || {};
@@ -450,7 +459,7 @@ export const action = async ({ request }) => {
             mutation productVariantsBulkUpdate($productId: ID!, $variants: [ProductVariantsBulkInput!]!) {
               productVariantsBulkUpdate(productId: $productId, variants: $variants) {
                 product { id }
-                productVariants { id price compareAtPrice sku barcode inventoryItem { measurement { weight { value unit } } } }
+                productVariants { id title selectedOptions { name value } price compareAtPrice sku barcode inventoryItem { measurement { weight { value unit } } } }
                 userErrors { field message }
               }
             }`;
@@ -459,7 +468,15 @@ export const action = async ({ request }) => {
             variables: { productId, variants },
           });
           const resultData = await result.json();
-          const userErrors = resultData.data?.productVariantsBulkUpdate?.userErrors || [];
+          const userErrors = variantUpdateErrors(resultData);
+          let verificationError = null;
+          if (userErrors.length === 0 && titlePlans.size > 0) {
+            try {
+              await verifyVariantTitleChanges(admin, titlePlans);
+            } catch (error) {
+              verificationError = error;
+            }
+          }
           if (userErrors.length > 0) {
             errorCount += variantLevelChanges.length;
             errors.push({ product: productChanges[0]?.productTitle, errors: userErrors.map(e => e.message) });
@@ -478,18 +495,26 @@ export const action = async ({ request }) => {
               });
             }
           } else {
-            successCount += variantLevelChanges.length;
+            if (verificationError) {
+              errorCount += variantLevelChanges.length;
+              errors.push({ product: productChanges[0]?.productTitle, errors: [
+                `Shopify accepted the edit but its saved state could not be verified: ${verificationError.message} Undo data has been preserved; check the product before retrying.`,
+              ] });
+            } else {
+              successCount += variantLevelChanges.length;
+            }
             for (const change of variantLevelChanges) {
+              const titlePlan = change.field === "variantTitle" ? titlePlans.get(change.variantId) : null;
               historyRecords.push({
                 shop: session.shop,
                 productId: change.productId,
                 variantId: change.variantId,
                 productTitle: change.productTitle,
                 variantTitle: change.variantTitle || null,
-                oldPrice: change.oldValue,
-                newPrice: change.newValue,
+                oldPrice: titlePlan ? titlePlan.before : change.oldValue,
+                newPrice: titlePlan ? titlePlan.after : change.newValue,
                 changeType: change.field,
-                changeSource: "bulk_edit",
+                changeSource: verificationError ? "bulk_edit_unverified" : "bulk_edit",
               });
             }
           }
@@ -635,7 +660,12 @@ export const action = async ({ request }) => {
       errors.push({ product: "Database", errors: ["Some changes were applied to Shopify but could not be saved to history. Check your products to verify."] });
     }
 
-    return { success: true, successCount, errorCount, errors, totalProducts: Object.keys(changesByProduct).length, partialWarning: errorCount > 0 };
+    const undoChanges = historyRecords.filter(record => ["bulk_edit", "bulk_edit_unverified"].includes(record.changeSource)).map(record => ({
+      productId: record.productId, productTitle: record.productTitle,
+      variantId: record.variantId, variantTitle: record.variantTitle,
+      field: record.changeType, oldValue: record.oldPrice, newValue: record.newPrice,
+    }));
+    return { success: true, successCount, errorCount, errors, undoChanges, totalProducts: Object.keys(changesByProduct).length, partialWarning: errorCount > 0 };
   }
 
   if (intent === "search_products") {
@@ -658,6 +688,7 @@ export const action = async ({ request }) => {
                 edges {
                   node {
                     id title price compareAtPrice sku barcode inventoryQuantity
+                    selectedOptions { name value }
                     inventoryItem { id tracked measurement { weight { value unit } } }
                   }
                 }
@@ -683,6 +714,7 @@ export const action = async ({ request }) => {
                 edges {
                   node {
                     id title price compareAtPrice sku barcode inventoryQuantity
+                    selectedOptions { name value }
                     inventoryItem { id tracked }
                   }
                 }
@@ -730,6 +762,7 @@ export const action = async ({ request }) => {
     const changes = JSON.parse(changesRaw);
     let successCount = 0;
     let errorCount = 0;
+    const errors = [];
 
     const changesByProduct = {};
     for (const change of changes) {
@@ -743,6 +776,10 @@ export const action = async ({ request }) => {
         const productLevelChanges = productChanges.filter(c => ["title", "handle", "vendor", "productType", "status", "tags", "templateSuffix"].includes(c.field));
         const inventoryQuantityChanges = productChanges.filter(c => c.field === "inventoryQuantity");
         const variantLevelChanges = productChanges.filter(c => !c.field.startsWith("metafield::") && !["title", "handle", "vendor", "productType", "status", "tags", "templateSuffix", "inventoryQuantity"].includes(c.field));
+        const titlePlans = await prepareVariantTitleChanges(admin, productId,
+          variantLevelChanges.filter(change => change.field === "variantTitle").map(change => ({
+            variantId: change.variantId, oldValue: change.newValue, newValue: change.oldValue,
+          })));
 
         // Revert metafield changes
         if (metafieldChanges.length > 0) {
@@ -782,12 +819,14 @@ export const action = async ({ request }) => {
         }
 
         if (variantLevelChanges.length > 0) {
-          const variants = variantLevelChanges.map(c => {
-            const v = { id: c.variantId };
+          const variantMap = {};
+          for (const c of variantLevelChanges) {
+            const v = variantMap[c.variantId] ||= { id: c.variantId };
             if (c.field === "price") v.price = c.oldValue;
             else if (c.field === "compareAtPrice") v.compareAtPrice = c.oldValue;
             else if (c.field === "sku") v.sku = c.oldValue;
             else if (c.field === "barcode") v.barcode = c.oldValue;
+            else if (c.field === "variantTitle") Object.assign(v, titlePlans.get(c.variantId).input);
             else if (c.field === "weight") {
               v.inventoryItem = v.inventoryItem || {};
               v.inventoryItem.measurement = { weight: { value: parseFloat(c.oldValue), unit: "POUNDS" } };
@@ -796,12 +835,18 @@ export const action = async ({ request }) => {
               v.inventoryItem = v.inventoryItem || {};
               v.inventoryItem.tracked = c.oldValue === "true";
             }
-            return v;
-          });
-          await admin.graphql(`#graphql
+          }
+          const variants = Object.values(variantMap);
+          const response = await admin.graphql(`#graphql
             mutation productVariantsBulkUpdate($productId: ID!, $variants: [ProductVariantsBulkInput!]!) {
-              productVariantsBulkUpdate(productId: $productId, variants: $variants) { product { id } userErrors { field message } }
+              productVariantsBulkUpdate(productId: $productId, variants: $variants) {
+                productVariants { id title selectedOptions { name value } }
+                userErrors { field message }
+              }
             }`, { variables: { productId, variants } });
+          const userErrors = variantUpdateErrors(await response.json());
+          if (userErrors.length) throw new Error(userErrors.map(error => error.message).join("; "));
+          await verifyVariantTitleChanges(admin, titlePlans);
           successCount += variantLevelChanges.length;
         }
 
@@ -832,10 +877,11 @@ export const action = async ({ request }) => {
         }
       } catch (err) {
         errorCount += productChanges.length;
+        errors.push({ product: productChanges[0]?.productTitle, errors: [err.message || "Undo failed"] });
       }
     }
 
-    return { success: true, successCount, errorCount, reverted: true };
+    return { success: errorCount === 0, successCount, errorCount, errors, reverted: true };
   }
 
   return { success: false };
@@ -851,6 +897,7 @@ const BASE_EDITABLE_FIELDS = [
   { value: "compareAtPrice", label: "Compare-at Price", icon: "🏷", category: "numeric", level: "variant", accessor: (v) => v.compareAtPrice },
 
   // Text (variant-level)
+  { ...VARIANT_TITLE_FIELD, icon: "Aa" },
   { value: "sku", label: "SKU", icon: "🔢", category: "text", level: "variant", accessor: (v) => v.sku || "" },
   { value: "barcode", label: "Barcode", icon: "📊", category: "text", level: "variant", accessor: (v) => v.barcode || "" },
   { value: "weight", label: "Weight", icon: "⚖️", category: "numeric", level: "variant", accessor: (v) => { const w = v.inventoryItem?.measurement?.weight?.value; return w != null ? String(w) : "0"; } },
@@ -1623,7 +1670,7 @@ export default function BulkEdit() {
   };
 
   // ── Value calculation ──
-  const calcValue = (current, mod) => {
+  const calcValue = useCallback((current, mod) => {
     const fieldDef = getFieldDef(mod.field, allFields);
     if (!fieldDef) return null;
 
@@ -1717,7 +1764,7 @@ export default function BulkEdit() {
     }
 
     return null;
-  };
+  }, [allFields]);
 
   // Helper to get current metafield value from product
   const getMetafieldValue = (product, namespace, key) => {
@@ -1809,8 +1856,45 @@ export default function BulkEdit() {
     return result;
   }, [step, selected, modifications, allFields, excludedVariantIds]);
 
+  const titleValidationErrors = useMemo(() => {
+    const titleMods = modifications.filter(mod => mod.field === "variantTitle");
+    if (titleMods.length === 0) return [];
+    if (titleMods.length > 1) return ["Use one Variant Title modification at a time. Run additional title changes separately."];
+    const mod = titleMods[0];
+    if (!mod.value) return [];
+    const errors = new Set();
+    for (const product of selected) {
+      const combinations = new Map();
+      for (const { node: variant } of product.variants?.edges || []) {
+        const isSelected = !excludedVariantIds.has(variant.id);
+        let options = variant.selectedOptions;
+        let changed = false;
+        if (isSelected) {
+          const value = calcValue(variant.title, mod);
+          changed = value !== variant.title;
+          if (changed) {
+            try {
+              options = parseVariantTitle(value, variant.selectedOptions);
+            } catch (error) {
+              errors.add(`${product.title}: ${error.message}`);
+              continue;
+            }
+          }
+        }
+        if (!options) continue; // Server preflight also checks every unloaded sibling.
+        const key = JSON.stringify(options.map(option => option.value));
+        const previous = combinations.get(key);
+        if (previous && (previous.changed || changed)) {
+          errors.add(`${product.title}: "${titleFromOptions(options)}" would duplicate another variant. Each option combination must be unique.`);
+        }
+        combinations.set(key, { changed });
+      }
+    }
+    return [...errors];
+  }, [selected, modifications, excludedVariantIds, calcValue]);
+
   const canConfigure = selectedIds.size > 0;
-  const canPreview = canConfigure && modifications.length > 0 && modifications.every((m) => m.value);
+  const canPreview = canConfigure && modifications.length > 0 && modifications.every((m) => m.value) && titleValidationErrors.length === 0;
 
   // ── Live preview ──
   const livePreview = useMemo(() => {
@@ -1873,6 +1957,10 @@ export default function BulkEdit() {
   const handleExecute = () => setShowConfirmDialog(true);
 
   const confirmExecute = () => {
+    if (titleValidationErrors.length > 0) {
+      shopify.toast.show(titleValidationErrors[0], { isError: true });
+      return;
+    }
     setShowConfirmDialog(false);
     // Build changes fresh
     const changesToSubmit = [];
@@ -1969,10 +2057,16 @@ export default function BulkEdit() {
       // Execute completed — show final results
       setExecutionProgress(null);
       setExecutionResult(fetcher.data);
+      setLastChanges(fetcher.data.undoChanges || null);
       setStep(4);
       shopify.toast.show(fetcher.data.successCount + " changes applied" + (fetcher.data.errorCount > 0 ? ", " + fetcher.data.errorCount + " errors" : ""));
     }
     if (fetcher.data?.reverted) {
+      if (fetcher.data.errorCount > 0) {
+        const message = fetcher.data.errors?.[0]?.errors?.[0] || "Some changes could not be undone. Check the products before retrying.";
+        shopify.toast.show(message, { isError: true });
+        return;
+      }
       shopify.toast.show("Reverted " + fetcher.data.successCount + " changes to original values");
       setExecutionResult(null);
       setLastChanges(null);
@@ -2434,6 +2528,7 @@ export default function BulkEdit() {
                             <option value="compareAtPrice">Compare-at Price</option>
                           </optgroup>
                           <optgroup label="Variant Fields">
+                            <option value="variantTitle">Variant Title</option>
                             <option value="sku">SKU</option>
                             <option value="barcode">Barcode</option>
                             <option value="weight">Weight</option>
@@ -2473,6 +2568,12 @@ export default function BulkEdit() {
                         </select>
                       </div>
                     </div>
+
+                    {mod.field === "variantTitle" && (
+                      <div style={{ fontSize: "12px", color: "#637381", marginTop: "10px" }}>
+                        Shopify builds Variant Title from option values. For multiple options, keep their order and separate them with &quot; / &quot; (for example, Blue / Large). Search/Replace, add text, and remove text work on the existing title. This changes only selected variants, not the product title or option names. Blank titles and duplicate option combinations are not allowed.
+                      </div>
+                    )}
 
                     <div className="mod-grid-2col" style={{ display: "grid", gridTemplateColumns: isFindReplace ? "1fr 1fr" : isNumeric ? "1fr 1fr" : "1fr", gap: "12px", marginTop: "12px" }}>
                       <div>
@@ -2587,6 +2688,15 @@ export default function BulkEdit() {
             )}
           </s-box>
 
+          {titleValidationErrors.length > 0 && (
+            <s-box padding="base">
+              <div role="alert" style={{ ...styles.card, border: "1px solid #d72c0d", color: "#d72c0d" }}>
+                <strong>Check Variant Title changes</strong>
+                {titleValidationErrors.map(message => <div key={message} style={{ marginTop: "6px", fontSize: "13px" }}>{message}</div>)}
+              </div>
+            </s-box>
+          )}
+
           {/* Live Preview */}
           {livePreview.length > 0 && (
             <s-box padding="base">
@@ -2634,7 +2744,7 @@ export default function BulkEdit() {
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "8px" }}>
               <button style={styles.secondaryBtn} onClick={() => setStep(1)}>← Back</button>
               <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" }}>
-                {!canPreview && modifications.length > 0 && (
+                {!canPreview && modifications.length > 0 && titleValidationErrors.length === 0 && (
                   <span style={{ fontSize: "13px", color: "#d72c0d" }}>Enter a value for all modifications</span>
                 )}
                 <button style={{ ...styles.primaryBtn(canPreview), whiteSpace: "nowrap" }} onClick={() => canPreview && setStep(3)} disabled={!canPreview}>

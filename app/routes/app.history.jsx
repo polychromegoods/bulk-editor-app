@@ -4,6 +4,8 @@ import { useAppBridge } from "@shopify/app-bridge-react";
 import { boundary } from "@shopify/shopify-app-react-router/server";
 import { authenticate } from "../shopify.server";
 import prisma from "../db.server";
+import { displayHistoryValue, variantUpdateErrors } from "../lib/variant-title";
+import { prepareVariantTitleChanges, verifyVariantTitleChanges } from "../lib/variant-title.server";
 
 export const loader = async ({ request }) => {
   const { session } = await authenticate.admin(request);
@@ -111,6 +113,7 @@ export const action = async ({ request }) => {
 
     let successCount = 0;
     let errorCount = 0;
+    const errors = [];
 
     // Group by product for efficient mutation
     const byProduct = {};
@@ -123,10 +126,18 @@ export const action = async ({ request }) => {
       try {
         // Separate product-level and variant-level changes
         const productLevelFields = ["title", "vendor", "productType", "status", "tags", "templateSuffix", "handle"];
-        const variantLevelFields = ["price", "compareAtPrice", "sku", "barcode", "weight", "taxable", "cost", "tracked"];
+        const variantLevelFields = ["price", "compareAtPrice", "sku", "barcode", "weight", "taxable", "cost", "tracked", "variantTitle"];
         const productLevelRecs = recs.filter(r => productLevelFields.includes(r.changeType));
         const inventoryQuantityRecs = recs.filter(r => r.changeType === "inventoryQuantity");
         const variantLevelRecs = recs.filter(r => (variantLevelFields.includes(r.changeType) || !productLevelFields.includes(r.changeType)) && r.changeType !== "inventoryQuantity");
+
+        // Validate exact current/target options before writing anything to this product.
+        const titlePlans = await prepareVariantTitleChanges(admin, productId,
+          recs.filter(rec => rec.changeType === "variantTitle").map(rec => ({
+            variantId: rec.variantId,
+            oldValue: rec.newPrice,
+            newValue: rec.oldPrice,
+          })));
 
         // Revert product-level changes (title, vendor, tags, etc.)
         if (productLevelRecs.length > 0) {
@@ -157,6 +168,7 @@ export const action = async ({ request }) => {
 
           if (userErrors.length > 0) {
             errorCount += productLevelRecs.length;
+            errors.push(...userErrors.map(error => `${productId}: ${error.message}`));
             console.error(`[History] Revert product-level error for ${productId}:`, userErrors);
           } else {
             successCount += productLevelRecs.length;
@@ -189,6 +201,8 @@ export const action = async ({ request }) => {
             const field = rec.changeType;
             if (field === "price" || field === "automation" || field === "automation_compare") {
               variantMap[rec.variantId].price = rec.oldPrice;
+            } else if (field === "variantTitle") {
+              Object.assign(variantMap[rec.variantId], titlePlans.get(rec.variantId).input);
             } else if (field === "compareAtPrice") {
               variantMap[rec.variantId].compareAtPrice = rec.oldPrice;
             } else if (field === "sku") {
@@ -212,7 +226,7 @@ export const action = async ({ request }) => {
           const mutation = `#graphql
             mutation productVariantsBulkUpdate($productId: ID!, $variants: [ProductVariantsBulkInput!]!) {
               productVariantsBulkUpdate(productId: $productId, variants: $variants) {
-                productVariants { id price }
+                productVariants { id price title selectedOptions { name value } }
                 userErrors { field message }
               }
             }`;
@@ -221,12 +235,14 @@ export const action = async ({ request }) => {
             variables: { productId, variants },
           });
           const resultData = await result.json();
-          const userErrors = resultData.data?.productVariantsBulkUpdate?.userErrors || [];
+          const userErrors = variantUpdateErrors(resultData);
 
           if (userErrors.length > 0) {
             errorCount += variantRevertRecs.length;
+            errors.push(...userErrors.map(error => `${productId}: ${error.message}`));
             console.error(`[History] Revert variant-level error for ${productId}:`, userErrors);
           } else {
+            if (titlePlans.size > 0) await verifyVariantTitleChanges(admin, titlePlans);
             successCount += variantRevertRecs.length;
             for (const rec of variantRevertRecs) {
               await prisma.priceHistory.create({
@@ -277,11 +293,12 @@ export const action = async ({ request }) => {
         }
       } catch (err) {
         errorCount += recs.length;
+        errors.push(`${productId}: ${err.message || "Undo failed. Check the product before retrying."}`);
         console.error(`[History] Revert error for product ${productId}:`, err.message);
       }
     }
 
-    return { success: true, reverted: true, successCount, errorCount };
+    return { success: errorCount === 0, reverted: true, successCount, errorCount, errors };
   }
 
   return { error: "Unknown intent" };
@@ -342,6 +359,8 @@ export default function HistoryPage() {
   })();
 
   const formatPrice = (priceStr) => {
+    const displayValue = displayHistoryValue(priceStr);
+    if (displayValue !== priceStr) return displayValue;
     const num = parseFloat(priceStr);
     if (isNaN(num)) return priceStr;
     if (Math.abs(num) >= 1e6) return `$${(num / 1e6).toFixed(1)}M`;
@@ -365,8 +384,13 @@ export default function HistoryPage() {
   };
 
   useEffect(() => {
-    if (fetcher.data?.success && fetcher.data?.reverted) {
-      shopify.toast.show(`Reverted ${fetcher.data.successCount} changes!`);
+    if (fetcher.data?.reverted) {
+      if (fetcher.data.errorCount > 0) {
+        const detail = fetcher.data.errors?.[0] || "Check the product before retrying.";
+        shopify.toast.show(`Reverted ${fetcher.data.successCount} changes; ${fetcher.data.errorCount} failed. ${detail}`, { isError: true });
+      } else {
+        shopify.toast.show(`Reverted ${fetcher.data.successCount} changes!`);
+      }
       setRevertingRun(null);
     }
     if (fetcher.data?.success && fetcher.data?.cleared) {
@@ -496,6 +520,7 @@ export default function HistoryPage() {
             <option value="">All Sources</option>
             <option value="bulk_edit">Bulk Edit</option>
             <option value="bulk_edit_failed">Failed</option>
+            <option value="bulk_edit_unverified">Needs Verification</option>
             <option value="manual_revert">Manual Revert</option>
             <option value="automation">Automation</option>
           </select>
@@ -532,13 +557,15 @@ export default function HistoryPage() {
           <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
             {groupedHistory.map((run) => {
               const isExpanded = expandedRuns.has(run.id);
-              const successEntries = run.entries.filter(e => e.changeSource !== "bulk_edit_failed");
+              const reversibleEntries = run.entries.filter(e => e.changeSource !== "bulk_edit_failed");
+              const successEntries = reversibleEntries.filter(e => e.changeSource !== "bulk_edit_unverified");
+              const unverifiedCount = reversibleEntries.length - successEntries.length;
               const failedEntries = run.entries.filter(e => e.changeSource === "bulk_edit_failed");
               const changeCount = successEntries.length;
               const failedCount = failedEntries.length;
               const isRevert = run.source === "manual_revert";
-              const isFailed = run.source === "bulk_edit_failed";
-              const hasFailures = failedCount > 0;
+              const isFailed = failedCount === run.entries.length;
+              const hasFailures = failedCount > 0 || unverifiedCount > 0;
               const uniqueProducts = [...new Set(run.entries.map(e => e.productTitle))];
               const priceFields = ["price", "compareAtPrice", "cost", "automation", "automation_compare"];
               // Only compute net change from successful entries
@@ -575,6 +602,9 @@ export default function HistoryPage() {
                               {failedCount} failed
                             </span>
                           )}
+                          {unverifiedCount > 0 && (
+                            <span style={badgeStyle("warning")}>{unverifiedCount} needs verification</span>
+                          )}
                           <span style={badgeStyle(isRevert ? "warning" : isFailed ? "critical" : "default")}>
                             {run.source === "bulk_edit_failed" ? "failed" : run.source.replace(/_/g, " ")}
                           </span>
@@ -590,7 +620,7 @@ export default function HistoryPage() {
                       </div>
                       {/* Action buttons — hide for fully-failed runs (nothing to undo) */}
                       <div style={{ display: "flex", gap: "6px", flexShrink: 0 }} onClick={(e) => e.stopPropagation()}>
-                        {!isRevert && !isFailed && successEntries.length > 0 && run.entries[0].bulkEditId && (
+                        {!isRevert && !isFailed && reversibleEntries.length > 0 && run.entries[0].bulkEditId && (
                           <>
                             <button
                               onClick={() => handleCloneRun(run.entries[0].bulkEditId)}
@@ -644,15 +674,15 @@ export default function HistoryPage() {
                                     {entry.variantTitle || "Default"}
                                   </td>
                                   <td style={{ padding: "8px 12px", color: "#637381", fontSize: "12px" }}>
-                                    {entry.changeType}
+                                    {entry.changeType === "variantTitle" ? "Variant Title" : entry.changeType}
                                   </td>
                                   <td style={{ padding: "8px 12px", textAlign: "right" }}>
-                                    {formatPrice(entry.oldPrice)}
+                                    {entry.changeType === "variantTitle" ? displayHistoryValue(entry.oldPrice) : formatPrice(entry.oldPrice)}
                                   </td>
                                   <td style={{ padding: "8px 12px", textAlign: "right", fontWeight: 600, color: isFail ? "#d72c0d" : undefined }}>
                                     {isFail ? (
-                                      <span title={entry.newPrice} style={{ fontSize: "12px", maxWidth: "180px", display: "inline-block", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                                        {entry.newPrice}
+                                      <span title={displayHistoryValue(entry.newPrice)} style={{ fontSize: "12px", maxWidth: "180px", display: "inline-block", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                        {displayHistoryValue(entry.newPrice)}
                                       </span>
                                     ) : (
                                       formatPrice(entry.newPrice)
@@ -661,6 +691,8 @@ export default function HistoryPage() {
                                   <td style={{ padding: "8px 12px", textAlign: "right" }}>
                                     {isFail ? (
                                       <span style={{ ...badgeStyle("critical"), fontSize: "10px" }}>Failed</span>
+                                    ) : entry.changeSource === "bulk_edit_unverified" ? (
+                                      <span style={{ ...badgeStyle("warning"), fontSize: "10px" }}>Needs verification</span>
                                     ) : isNumeric ? (
                                       <span style={{ color: diff < 0 ? "#d72c0d" : diff > 0 ? "#1a7f37" : "#637381", fontWeight: 600 }}>
                                         {formatDiff(diff)}
