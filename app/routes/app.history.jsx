@@ -6,6 +6,8 @@ import { authenticate } from "../shopify.server";
 import prisma from "../db.server";
 import { displayHistoryValue, variantUpdateErrors } from "../lib/variant-title";
 import { prepareVariantTitleChanges, verifyVariantTitleChanges } from "../lib/variant-title.server";
+import { INVENTORY_EDIT_FIELDS } from "../lib/variant-inventory";
+import { mergeVariantInventoryInput, prepareVariantInventoryChanges, verifyVariantInventoryChanges } from "../lib/variant-inventory.server";
 
 export const loader = async ({ request }) => {
   const { session } = await authenticate.admin(request);
@@ -126,7 +128,7 @@ export const action = async ({ request }) => {
       try {
         // Separate product-level and variant-level changes
         const productLevelFields = ["title", "vendor", "productType", "status", "tags", "templateSuffix", "handle"];
-        const variantLevelFields = ["price", "compareAtPrice", "sku", "barcode", "weight", "taxable", "cost", "tracked", "variantTitle"];
+        const variantLevelFields = ["price", "compareAtPrice", "sku", "barcode", "weight", "weightUnit", "taxable", "cost", "tracked", "variantTitle"];
         const productLevelRecs = recs.filter(r => productLevelFields.includes(r.changeType));
         const inventoryQuantityRecs = recs.filter(r => r.changeType === "inventoryQuantity");
         const variantLevelRecs = recs.filter(r => (variantLevelFields.includes(r.changeType) || !productLevelFields.includes(r.changeType)) && r.changeType !== "inventoryQuantity");
@@ -135,6 +137,14 @@ export const action = async ({ request }) => {
         const titlePlans = await prepareVariantTitleChanges(admin, productId,
           recs.filter(rec => rec.changeType === "variantTitle").map(rec => ({
             variantId: rec.variantId,
+            oldValue: rec.newPrice,
+            newValue: rec.oldPrice,
+          })));
+        // Validate inventory snapshots before any product or variant writes as well.
+        const inventoryPlans = await prepareVariantInventoryChanges(admin, productId,
+          recs.filter(rec => INVENTORY_EDIT_FIELDS.includes(rec.changeType)).map(rec => ({
+            variantId: rec.variantId,
+            field: rec.changeType,
             oldValue: rec.newPrice,
             newValue: rec.oldPrice,
           })));
@@ -209,13 +219,10 @@ export const action = async ({ request }) => {
               variantMap[rec.variantId].sku = rec.oldPrice;
             } else if (field === "barcode") {
               variantMap[rec.variantId].barcode = rec.oldPrice;
-            } else if (field === "weight") {
-              variantMap[rec.variantId].weight = parseFloat(rec.oldPrice) || 0;
+            } else if (INVENTORY_EDIT_FIELDS.includes(field)) {
+              mergeVariantInventoryInput(variantMap[rec.variantId], inventoryPlans.get(rec.variantId));
             } else if (field === "taxable") {
               variantMap[rec.variantId].taxable = rec.oldPrice === "true";
-            } else if (field === "cost") {
-              variantMap[rec.variantId].inventoryItem = variantMap[rec.variantId].inventoryItem || {};
-              variantMap[rec.variantId].inventoryItem.cost = parseFloat(rec.oldPrice) || 0;
             } else if (field === "tracked") {
               variantMap[rec.variantId].inventoryItem = variantMap[rec.variantId].inventoryItem || {};
               variantMap[rec.variantId].inventoryItem.tracked = rec.oldPrice === "true";
@@ -243,6 +250,7 @@ export const action = async ({ request }) => {
             console.error(`[History] Revert variant-level error for ${productId}:`, userErrors);
           } else {
             if (titlePlans.size > 0) await verifyVariantTitleChanges(admin, titlePlans);
+            if (inventoryPlans.size > 0) await verifyVariantInventoryChanges(admin, inventoryPlans);
             successCount += variantRevertRecs.length;
             for (const rec of variantRevertRecs) {
               await prisma.priceHistory.create({
@@ -358,9 +366,9 @@ export default function HistoryPage() {
     return groups;
   })();
 
-  const formatPrice = (priceStr) => {
+  const formatPrice = (priceStr, field) => {
     const displayValue = displayHistoryValue(priceStr);
-    if (displayValue !== priceStr) return displayValue;
+    if (displayValue !== priceStr || ["variantTitle", "weight", "weightUnit"].includes(field)) return displayValue;
     const num = parseFloat(priceStr);
     if (isNaN(num)) return priceStr;
     if (Math.abs(num) >= 1e6) return `$${(num / 1e6).toFixed(1)}M`;
@@ -571,6 +579,7 @@ export default function HistoryPage() {
               // Only compute net change from successful entries
               const netChange = successEntries.reduce((sum, e) => {
                 if (!priceFields.includes(e.changeType)) return sum;
+                if (displayHistoryValue(e.oldPrice) !== e.oldPrice || displayHistoryValue(e.newPrice) !== e.newPrice) return sum;
                 const oldVal = parseFloat(e.oldPrice);
                 const newVal = parseFloat(e.newPrice);
                 if (isNaN(oldVal) || isNaN(newVal)) return sum;
@@ -664,7 +673,10 @@ export default function HistoryPage() {
                               const oldPrice = parseFloat(entry.oldPrice);
                               const newPrice = parseFloat(entry.newPrice);
                               const diff = newPrice - oldPrice;
-                              const isNumeric = !isNaN(oldPrice) && !isNaN(newPrice);
+                              const isNumeric = !["weight", "weightUnit"].includes(entry.changeType)
+                                && displayHistoryValue(entry.oldPrice) === entry.oldPrice
+                                && displayHistoryValue(entry.newPrice) === entry.newPrice
+                                && !isNaN(oldPrice) && !isNaN(newPrice);
                               return (
                                 <tr key={entry.id} style={{ borderBottom: "1px solid #f1f2f3", backgroundColor: isFail ? "#fef3f2" : "white" }}>
                                   <td style={{ padding: "8px 12px", fontWeight: 600, maxWidth: "150px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={entry.productTitle}>
@@ -674,10 +686,10 @@ export default function HistoryPage() {
                                     {entry.variantTitle || "Default"}
                                   </td>
                                   <td style={{ padding: "8px 12px", color: "#637381", fontSize: "12px" }}>
-                                    {entry.changeType === "variantTitle" ? "Variant Title" : entry.changeType}
+                                    {({ variantTitle: "Variant Title", cost: "Cost per item", weightUnit: "Weight Unit" })[entry.changeType] || entry.changeType}
                                   </td>
                                   <td style={{ padding: "8px 12px", textAlign: "right" }}>
-                                    {entry.changeType === "variantTitle" ? displayHistoryValue(entry.oldPrice) : formatPrice(entry.oldPrice)}
+                                    {formatPrice(entry.oldPrice, entry.changeType)}
                                   </td>
                                   <td style={{ padding: "8px 12px", textAlign: "right", fontWeight: 600, color: isFail ? "#d72c0d" : undefined }}>
                                     {isFail ? (
@@ -685,7 +697,7 @@ export default function HistoryPage() {
                                         {displayHistoryValue(entry.newPrice)}
                                       </span>
                                     ) : (
-                                      formatPrice(entry.newPrice)
+                                      formatPrice(entry.newPrice, entry.changeType)
                                     )}
                                   </td>
                                   <td style={{ padding: "8px 12px", textAlign: "right" }}>

@@ -6,6 +6,8 @@ import { authenticate } from "../shopify.server";
 import prisma from "../db.server";
 import { VARIANT_TITLE_FIELD, parseVariantTitle, titleFromOptions, variantUpdateErrors } from "../lib/variant-title";
 import { prepareVariantTitleChanges, verifyVariantTitleChanges } from "../lib/variant-title.server";
+import { INVENTORY_EDIT_FIELDS, VARIANT_INVENTORY_FIELDS, WEIGHT_UNIT_LABELS } from "../lib/variant-inventory";
+import { prepareVariantInventoryChanges, mergeVariantInventoryInput, verifyVariantInventoryChanges } from "../lib/variant-inventory.server";
 
 export const loader = async ({ request }) => {
   const { admin, session } = await authenticate.admin(request);
@@ -16,7 +18,7 @@ export const loader = async ({ request }) => {
 
   // Product query WITH weight (requires read_inventory scope)
   const PRODUCTS_QUERY_WITH_WEIGHT = `#graphql
-    query ($first: Int!, $after: String) {
+    query ($first: Int!, $after: String, $includeCosts: Boolean!) {
       products(first: $first, after: $after) {
         pageInfo { hasNextPage endCursor }
         edges {
@@ -33,7 +35,7 @@ export const loader = async ({ request }) => {
                 node {
                   id title price compareAtPrice sku barcode inventoryQuantity
                   selectedOptions { name value }
-                  inventoryItem { id tracked measurement { weight { value unit } } }
+                  inventoryItem { id tracked unitCost @include(if: $includeCosts) { amount currencyCode } measurement { weight { value unit } } }
                 }
               }
             }
@@ -44,7 +46,7 @@ export const loader = async ({ request }) => {
 
   // Fallback query WITHOUT weight (if read_inventory scope not granted)
   const PRODUCTS_QUERY_NO_WEIGHT = `#graphql
-    query ($first: Int!, $after: String) {
+    query ($first: Int!, $after: String, $includeCosts: Boolean!) {
       products(first: $first, after: $after) {
         pageInfo { hasNextPage endCursor }
         edges {
@@ -61,7 +63,7 @@ export const loader = async ({ request }) => {
                 node {
                   id title price compareAtPrice sku barcode inventoryQuantity
                   selectedOptions { name value }
-                  inventoryItem { id tracked }
+                  inventoryItem { id tracked unitCost @include(if: $includeCosts) { amount currencyCode } }
                 }
               }
             }
@@ -75,6 +77,7 @@ export const loader = async ({ request }) => {
   let hasNextPage = true;
   let endCursor = cursor;
   let useWeightQuery = true;
+  let includeCosts = true;
   let pagesLoaded = 0;
   const maxPages = loadAll ? 100 : 1; // 1 page for initial load, all for loadAll
 
@@ -82,9 +85,10 @@ export const loader = async ({ request }) => {
     try {
       const response = await admin.graphql(
         useWeightQuery ? PRODUCTS_QUERY_WITH_WEIGHT : PRODUCTS_QUERY_NO_WEIGHT,
-        { variables: { first: PAGE_SIZE, after: endCursor } }
+        { variables: { first: PAGE_SIZE, after: endCursor, includeCosts } }
       );
       const data = await response.json();
+      if (data.errors?.length && includeCosts) { includeCosts = false; continue; }
       if (data.errors && data.errors.length > 0 && useWeightQuery) {
         console.warn("Weight query failed, falling back to no-weight query:", data.errors[0]?.message);
         useWeightQuery = false;
@@ -96,6 +100,7 @@ export const loader = async ({ request }) => {
       endCursor = data.data?.products?.pageInfo?.endCursor || null;
       pagesLoaded++;
     } catch (err) {
+      if (includeCosts) { includeCosts = false; continue; }
       if (useWeightQuery) {
         console.warn("Weight query threw error, falling back to no-weight query:", err.message);
         useWeightQuery = false;
@@ -273,11 +278,13 @@ export const action = async ({ request }) => {
         const metafieldChanges = productChanges.filter(c => c.field.startsWith("metafield::"));
         const productLevelChanges = productChanges.filter(c => ["title", "handle", "vendor", "productType", "status", "tags", "templateSuffix"].includes(c.field));
         const inventoryQuantityChanges = productChanges.filter(c => c.field === "inventoryQuantity");
-        const variantLevelChanges = productChanges.filter(c => ["variantTitle", "price", "compareAtPrice", "sku", "barcode", "weight", "taxable", "tracked"].includes(c.field));
+        const variantLevelChanges = productChanges.filter(c => ["variantTitle", "price", "compareAtPrice", "sku", "barcode", "weight", "weightUnit", "cost", "taxable", "tracked"].includes(c.field));
         // Validate title edits against fresh options and ALL siblings before any
         // write for this product. Never rename unselected variants or option names.
         const titlePlans = await prepareVariantTitleChanges(admin, productId,
           variantLevelChanges.filter(change => change.field === "variantTitle"));
+        const inventoryPlans = await prepareVariantInventoryChanges(admin, productId,
+          variantLevelChanges.filter(change => INVENTORY_EDIT_FIELDS.includes(change.field)));
 
         // Apply metafield changes via metafieldsSet
         if (metafieldChanges.length > 0) {
@@ -438,14 +445,7 @@ export const action = async ({ request }) => {
             else if (change.field === "sku") v.sku = change.newValue;
             else if (change.field === "barcode") v.barcode = change.newValue;
             else if (change.field === "variantTitle") Object.assign(v, titlePlans.get(change.variantId).input);
-            else if (change.field === "weight") {
-              v.inventoryItem = v.inventoryItem || {};
-              v.inventoryItem.measurement = v.inventoryItem.measurement || {};
-              v.inventoryItem.measurement.weight = {
-                value: parseFloat(change.newValue),
-                unit: "POUNDS",
-              };
-            }
+            else if (INVENTORY_EDIT_FIELDS.includes(change.field)) mergeVariantInventoryInput(v, inventoryPlans.get(change.variantId));
             else if (change.field === "tracked") {
               v.inventoryItem = v.inventoryItem || {};
               v.inventoryItem.tracked = change.newValue === "true";
@@ -459,7 +459,7 @@ export const action = async ({ request }) => {
             mutation productVariantsBulkUpdate($productId: ID!, $variants: [ProductVariantsBulkInput!]!) {
               productVariantsBulkUpdate(productId: $productId, variants: $variants) {
                 product { id }
-                productVariants { id title selectedOptions { name value } price compareAtPrice sku barcode inventoryItem { measurement { weight { value unit } } } }
+                productVariants { id title selectedOptions { name value } price compareAtPrice sku barcode }
                 userErrors { field message }
               }
             }`;
@@ -470,9 +470,10 @@ export const action = async ({ request }) => {
           const resultData = await result.json();
           const userErrors = variantUpdateErrors(resultData);
           let verificationError = null;
-          if (userErrors.length === 0 && titlePlans.size > 0) {
+          if (userErrors.length === 0 && (titlePlans.size > 0 || inventoryPlans.size > 0)) {
             try {
               await verifyVariantTitleChanges(admin, titlePlans);
+              await verifyVariantInventoryChanges(admin, inventoryPlans);
             } catch (error) {
               verificationError = error;
             }
@@ -505,14 +506,15 @@ export const action = async ({ request }) => {
             }
             for (const change of variantLevelChanges) {
               const titlePlan = change.field === "variantTitle" ? titlePlans.get(change.variantId) : null;
+              const inventoryPlan = INVENTORY_EDIT_FIELDS.includes(change.field) ? inventoryPlans.get(change.variantId) : null;
               historyRecords.push({
                 shop: session.shop,
                 productId: change.productId,
                 variantId: change.variantId,
                 productTitle: change.productTitle,
                 variantTitle: change.variantTitle || null,
-                oldPrice: titlePlan ? titlePlan.before : change.oldValue,
-                newPrice: titlePlan ? titlePlan.after : change.newValue,
+                oldPrice: titlePlan ? titlePlan.before : inventoryPlan ? inventoryPlan.before[change.field] : change.oldValue,
+                newPrice: titlePlan ? titlePlan.after : inventoryPlan ? inventoryPlan.after[change.field] : change.newValue,
                 changeType: change.field,
                 changeSource: verificationError ? "bulk_edit_unverified" : "bulk_edit",
               });
@@ -672,7 +674,7 @@ export const action = async ({ request }) => {
     // Server-side product search using Shopify's query parameter
     const searchQuery = formData.get("query") || "";
     const SEARCH_QUERY_WITH_WEIGHT = `#graphql
-      query ($first: Int!, $after: String, $query: String) {
+      query ($first: Int!, $after: String, $query: String, $includeCosts: Boolean!) {
         products(first: $first, after: $after, query: $query) {
           pageInfo { hasNextPage endCursor }
           edges {
@@ -689,7 +691,7 @@ export const action = async ({ request }) => {
                   node {
                     id title price compareAtPrice sku barcode inventoryQuantity
                     selectedOptions { name value }
-                    inventoryItem { id tracked measurement { weight { value unit } } }
+                    inventoryItem { id tracked unitCost @include(if: $includeCosts) { amount currencyCode } measurement { weight { value unit } } }
                   }
                 }
               }
@@ -698,7 +700,7 @@ export const action = async ({ request }) => {
         }
       }`;
     const SEARCH_QUERY_NO_WEIGHT = `#graphql
-      query ($first: Int!, $after: String, $query: String) {
+      query ($first: Int!, $after: String, $query: String, $includeCosts: Boolean!) {
         products(first: $first, after: $after, query: $query) {
           pageInfo { hasNextPage endCursor }
           edges {
@@ -715,7 +717,7 @@ export const action = async ({ request }) => {
                   node {
                     id title price compareAtPrice sku barcode inventoryQuantity
                     selectedOptions { name value }
-                    inventoryItem { id tracked }
+                    inventoryItem { id tracked unitCost @include(if: $includeCosts) { amount currencyCode } }
                   }
                 }
               }
@@ -728,6 +730,7 @@ export const action = async ({ request }) => {
     let hasNextPage = true;
     let endCursor = null;
     let useWeight = true;
+    let includeCosts = true;
     let pages = 0;
     const maxPages = 10; // up to 2500 products
 
@@ -735,9 +738,10 @@ export const action = async ({ request }) => {
       try {
         const resp = await admin.graphql(
           useWeight ? SEARCH_QUERY_WITH_WEIGHT : SEARCH_QUERY_NO_WEIGHT,
-          { variables: { first: 250, after: endCursor, query: searchQuery || null } }
+          { variables: { first: 250, after: endCursor, query: searchQuery || null, includeCosts } }
         );
         const d = await resp.json();
+        if (d.errors?.length && includeCosts) { includeCosts = false; continue; }
         if (d.errors && d.errors.length > 0 && useWeight) {
           useWeight = false;
           continue;
@@ -748,6 +752,7 @@ export const action = async ({ request }) => {
         endCursor = d.data?.products?.pageInfo?.endCursor || null;
         pages++;
       } catch (err) {
+        if (includeCosts) { includeCosts = false; continue; }
         if (useWeight) { useWeight = false; continue; }
         console.error("[BulkEdit] Search error:", err.message);
         break;
@@ -779,6 +784,10 @@ export const action = async ({ request }) => {
         const titlePlans = await prepareVariantTitleChanges(admin, productId,
           variantLevelChanges.filter(change => change.field === "variantTitle").map(change => ({
             variantId: change.variantId, oldValue: change.newValue, newValue: change.oldValue,
+          })));
+        const inventoryPlans = await prepareVariantInventoryChanges(admin, productId,
+          variantLevelChanges.filter(change => INVENTORY_EDIT_FIELDS.includes(change.field)).map(change => ({
+            variantId: change.variantId, field: change.field, oldValue: change.newValue, newValue: change.oldValue,
           })));
 
         // Revert metafield changes
@@ -827,10 +836,7 @@ export const action = async ({ request }) => {
             else if (c.field === "sku") v.sku = c.oldValue;
             else if (c.field === "barcode") v.barcode = c.oldValue;
             else if (c.field === "variantTitle") Object.assign(v, titlePlans.get(c.variantId).input);
-            else if (c.field === "weight") {
-              v.inventoryItem = v.inventoryItem || {};
-              v.inventoryItem.measurement = { weight: { value: parseFloat(c.oldValue), unit: "POUNDS" } };
-            }
+            else if (INVENTORY_EDIT_FIELDS.includes(c.field)) mergeVariantInventoryInput(v, inventoryPlans.get(c.variantId));
             else if (c.field === "tracked") {
               v.inventoryItem = v.inventoryItem || {};
               v.inventoryItem.tracked = c.oldValue === "true";
@@ -847,6 +853,7 @@ export const action = async ({ request }) => {
           const userErrors = variantUpdateErrors(await response.json());
           if (userErrors.length) throw new Error(userErrors.map(error => error.message).join("; "));
           await verifyVariantTitleChanges(admin, titlePlans);
+          await verifyVariantInventoryChanges(admin, inventoryPlans);
           successCount += variantLevelChanges.length;
         }
 
@@ -900,7 +907,7 @@ const BASE_EDITABLE_FIELDS = [
   { ...VARIANT_TITLE_FIELD, icon: "Aa" },
   { value: "sku", label: "SKU", icon: "🔢", category: "text", level: "variant", accessor: (v) => v.sku || "" },
   { value: "barcode", label: "Barcode", icon: "📊", category: "text", level: "variant", accessor: (v) => v.barcode || "" },
-  { value: "weight", label: "Weight", icon: "⚖️", category: "numeric", level: "variant", accessor: (v) => { const w = v.inventoryItem?.measurement?.weight?.value; return w != null ? String(w) : "0"; } },
+  ...VARIANT_INVENTORY_FIELDS.map(field => ({ ...field, icon: field.value === "cost" ? "$" : "W" })),
   { value: "inventoryQuantity", label: "Inventory Quantity", icon: "📦", category: "numeric", level: "variant", accessor: (v) => String(v.inventoryQuantity ?? 0) },
   { value: "tracked", label: "Inventory Tracked", icon: "☑️", category: "select", level: "variant", accessor: (v) => v.inventoryItem?.tracked ? "true" : "false", options: ["true", "false"] },
   // Text (product-level)
@@ -1773,6 +1780,12 @@ export default function BulkEdit() {
     return mf?.node?.value || "";
   };
 
+  const weightContext = useCallback((variant, field) => ["weight", "weightUnit"].includes(field) ? {
+    oldUnit: variant.inventoryItem?.measurement?.weight?.unit,
+    oldWeight: variant.inventoryItem?.measurement?.weight?.value,
+    newUnit: modifications.find(mod => mod.field === "weightUnit")?.value || variant.inventoryItem?.measurement?.weight?.unit,
+  } : {}, [modifications]);
+
   // ── Build changes ──
   const changes = useMemo(() => {
     if (step !== 3) return [];
@@ -1814,14 +1827,14 @@ export default function BulkEdit() {
             // Skip excluded variants (from variant title filter)
             if (excludedVariantIds.has(variant.id)) continue;
             const cur = fieldDef.accessor ? fieldDef.accessor(variant) : "";
-            if (!cur && mod.type !== "exact" && mod.type !== "set" && fieldDef.category === "numeric") continue;
+            if (!cur && mod.field !== "cost" && mod.type !== "exact" && mod.type !== "set" && fieldDef.category === "numeric") continue;
 
             const nv = calcValue(cur || (fieldDef.category === "numeric" ? "0" : ""), mod);
             if (nv === null) continue;
 
             // Compare
             if (fieldDef.category === "numeric") {
-              if (parseFloat(cur || "0") === parseFloat(nv)) continue;
+              if (!(["cost", "weight"].includes(mod.field) && cur === "") && parseFloat(cur || "0") === parseFloat(nv)) continue;
             } else {
               if ((cur || "") === nv) continue;
             }
@@ -1832,9 +1845,10 @@ export default function BulkEdit() {
               variantId: variant.id,
               variantTitle: variant.title,
               field: mod.field,
-              oldValue: cur || (fieldDef.category === "numeric" ? "0" : ""),
+              oldValue: ["cost", "weight"].includes(mod.field) ? cur : cur || (fieldDef.category === "numeric" ? "0" : ""),
               newValue: nv,
               modificationType: mod.type,
+              ...weightContext(variant, mod.field),
             });
             // Also show compare-at price change in preview
             if (mod.field === "price" && mod.compareAtOption && mod.compareAtOption !== "none") {
@@ -1854,7 +1868,7 @@ export default function BulkEdit() {
       }
     }
     return result;
-  }, [step, selected, modifications, allFields, excludedVariantIds]);
+  }, [step, selected, modifications, allFields, excludedVariantIds, weightContext]);
 
   const titleValidationErrors = useMemo(() => {
     const titleMods = modifications.filter(mod => mod.field === "variantTitle");
@@ -1893,8 +1907,37 @@ export default function BulkEdit() {
     return [...errors];
   }, [selected, modifications, excludedVariantIds, calcValue]);
 
+  const inventoryValidationErrors = useMemo(() => {
+    const errors = new Set();
+    const seen = new Set();
+    for (const mod of modifications.filter(mod => INVENTORY_EDIT_FIELDS.includes(mod.field))) {
+      if (seen.has(mod.field)) errors.add(`Use one ${getFieldDef(mod.field, allFields)?.label} modification per edit.`);
+      seen.add(mod.field);
+      if (!mod.value) continue;
+      if (mod.field !== "weightUnit" && (!Number.isFinite(Number(mod.value)) || (mod.type === "exact" && Number(mod.value) < 0))) {
+        errors.add("Cost and weight must be finite numbers of zero or more.");
+      }
+      for (const product of selected) {
+        for (const { node: variant } of product.variants?.edges || []) {
+          if (excludedVariantIds.has(variant.id)) continue;
+          if (mod.field === "cost" && (!variant.inventoryItem || !("unitCost" in variant.inventoryItem))) {
+            errors.add("Current costs are unavailable. Check View product costs permission and reload before editing cost.");
+          }
+          if (mod.field !== "cost" && !variant.inventoryItem?.measurement?.weight) {
+            const measurement = variant.inventoryItem?.measurement;
+            const addingFirstWeight = measurement?.weight === null && ["weight", "weightUnit"].every(field => modifications.some(edit => edit.field === field && edit.value));
+            if (!addingFirstWeight) errors.add(measurement?.weight === null
+              ? "For a variant with no weight set, add both Weight and Weight Unit modifications."
+              : "Current weight and unit are unavailable. Check inventory access and reload before editing weight.");
+          }
+        }
+      }
+    }
+    return [...errors];
+  }, [selected, modifications, excludedVariantIds, allFields]);
+
   const canConfigure = selectedIds.size > 0;
-  const canPreview = canConfigure && modifications.length > 0 && modifications.every((m) => m.value) && titleValidationErrors.length === 0;
+  const canPreview = canConfigure && modifications.length > 0 && modifications.every((m) => m.value) && titleValidationErrors.length === 0 && inventoryValidationErrors.length === 0;
 
   // ── Live preview ──
   const livePreview = useMemo(() => {
@@ -1925,13 +1968,14 @@ export default function BulkEdit() {
             const cur = fieldDef.accessor ? fieldDef.accessor(variant) : "";
             const nv = calcValue(cur || (fieldDef.category === "numeric" ? "0" : ""), mod);
             if (nv === null) continue;
-            if (fieldDef.category === "numeric" ? parseFloat(cur || "0") === parseFloat(nv) : (cur || "") === nv) continue;
+            if (fieldDef.category === "numeric" ? !(["cost", "weight"].includes(mod.field) && cur === "") && parseFloat(cur || "0") === parseFloat(nv) : (cur || "") === nv) continue;
             examples.push({
               title: product.title,
               variant: variant.title !== "Default Title" ? variant.title : null,
               field: mod.field,
-              oldValue: cur || (fieldDef.category === "numeric" ? "0" : "(empty)"),
+              oldValue: ["cost", "weight"].includes(mod.field) ? cur : cur || (fieldDef.category === "numeric" ? "0" : "(empty)"),
               newValue: nv,
+              ...weightContext(variant, mod.field),
             });
             // Also show compare-at price change in live preview
             if (mod.field === "price" && mod.compareAtOption && mod.compareAtOption !== "none" && examples.length < 10) {
@@ -1951,14 +1995,14 @@ export default function BulkEdit() {
       if (examples.length >= 10) break;
     }
     return examples;
-  }, [selected, modifications, allFields, excludedVariantIds]);
+  }, [selected, modifications, allFields, excludedVariantIds, weightContext]);
 
   // ── Execution ──
   const handleExecute = () => setShowConfirmDialog(true);
 
   const confirmExecute = () => {
-    if (titleValidationErrors.length > 0) {
-      shopify.toast.show(titleValidationErrors[0], { isError: true });
+    if (titleValidationErrors.length > 0 || inventoryValidationErrors.length > 0) {
+      shopify.toast.show(titleValidationErrors[0] || inventoryValidationErrors[0], { isError: true });
       return;
     }
     setShowConfirmDialog(false);
@@ -1988,8 +2032,8 @@ export default function BulkEdit() {
             const cur = fieldDef.accessor ? fieldDef.accessor(variant) : "";
             const nv = calcValue(cur || (fieldDef.category === "numeric" ? "0" : ""), mod);
             if (nv === null) continue;
-            if (fieldDef.category === "numeric" ? parseFloat(cur || "0") === parseFloat(nv) : (cur || "") === nv) continue;
-            changesToSubmit.push({ productId: product.id, productTitle: product.title, variantId: variant.id, variantTitle: variant.title, field: mod.field, oldValue: cur || (fieldDef.category === "numeric" ? "0" : ""), newValue: nv, modificationType: mod.type });
+            if (fieldDef.category === "numeric" ? !(["cost", "weight"].includes(mod.field) && cur === "") && parseFloat(cur || "0") === parseFloat(nv) : (cur || "") === nv) continue;
+            changesToSubmit.push({ productId: product.id, productTitle: product.title, variantId: variant.id, variantTitle: variant.title, field: mod.field, oldValue: ["cost", "weight"].includes(mod.field) ? cur : cur || (fieldDef.category === "numeric" ? "0" : ""), newValue: nv, modificationType: mod.type, ...weightContext(variant, mod.field) });
             // Also add compare-at price change if option is set on a price modification
             if (mod.field === "price" && mod.compareAtOption && mod.compareAtOption !== "none") {
               const curCompare = variant.compareAtPrice || "0";
@@ -2088,10 +2132,13 @@ export default function BulkEdit() {
   };
 
   // ── Format display value ──
-  const formatValue = (fieldValue, val) => {
+  const formatValue = (fieldValue, val, unit) => {
     const f = getFieldDef(fieldValue, allFields);
     if (!f) return val || "(empty)";
     if (fieldValue === "tracked") return val === "true" ? "✓ Tracked" : "✗ Not tracked";
+    if (fieldValue === "weightUnit") return WEIGHT_UNIT_LABELS[val] || val || "(unavailable)";
+    if (["cost", "weight"].includes(fieldValue) && val === "") return "(not set)";
+    if (fieldValue === "weight" && unit) return `${val} ${WEIGHT_UNIT_LABELS[unit] || unit}`;
     if (f.category === "numeric") {
       const priceFields = ["price", "compareAtPrice", "cost"];
       if (priceFields.includes(fieldValue)) return `$${val}`;
@@ -2105,14 +2152,11 @@ export default function BulkEdit() {
 
   // ── Impact summary for numeric changes ──
   const priceImpact = useMemo(() => {
-    const numericChanges = changes.filter(c => {
-      const f = getFieldDef(c.field);
-      return f?.category === "numeric";
-    });
+    const numericChanges = changes.filter(c => ["price", "compareAtPrice", "cost"].includes(c.field));
     if (numericChanges.length === 0) return null;
     let totalOld = 0, totalNew = 0, increases = 0, decreases = 0, unchanged = 0;
     for (const c of numericChanges) {
-      const o = parseFloat(c.oldValue);
+      const o = parseFloat(c.oldValue || "0");
       const n = parseFloat(c.newValue);
       totalOld += o;
       totalNew += n;
@@ -2531,7 +2575,9 @@ export default function BulkEdit() {
                             <option value="variantTitle">Variant Title</option>
                             <option value="sku">SKU</option>
                             <option value="barcode">Barcode</option>
+                            <option value="cost">Cost per item</option>
                             <option value="weight">Weight</option>
+                            <option value="weightUnit">Weight Unit</option>
                             <option value="inventoryQuantity">Inventory Quantity</option>
                             <option value="tracked">Inventory Tracked</option>
                           </optgroup>
@@ -2574,6 +2620,16 @@ export default function BulkEdit() {
                         Shopify builds Variant Title from option values. For multiple options, keep their order and separate them with &quot; / &quot; (for example, Blue / Large). Search/Replace, add text, and remove text work on the existing title. This changes only selected variants, not the product title or option names. Blank titles and duplicate option combinations are not allowed.
                       </div>
                     )}
+                    {mod.field === "cost" && (
+                      <div style={{ fontSize: "12px", color: "#637381", marginTop: "10px" }}>
+                        Sets cost per item in your shop currency, only for selected variants. Existing blank costs can be set to a number, including 0.
+                      </div>
+                    )}
+                    {["weight", "weightUnit"].includes(mod.field) && (
+                      <div style={{ fontSize: "12px", color: "#637381", marginTop: "10px" }}>
+                        Weight is stored per variant. Weight changes the number and keeps its current unit. Weight Unit changes the unit and keeps the number, without conversion. Add both modifications to set a new number and unit together. Only selected variants are updated; the store default unit is unchanged.
+                      </div>
+                    )}
 
                     <div className="mod-grid-2col" style={{ display: "grid", gridTemplateColumns: isFindReplace ? "1fr 1fr" : isNumeric ? "1fr 1fr" : "1fr", gap: "12px", marginTop: "12px" }}>
                       <div>
@@ -2583,7 +2639,7 @@ export default function BulkEdit() {
                         {isSelect ? (
                           <select value={mod.value} onChange={(e) => { updateMod(mod.id, "value", e.target.value); setActivePreset(null); }} style={styles.select}>
                             <option value="">Select...</option>
-                            {(fieldDef.options || []).map(o => <option key={o} value={o}>{mod.field === "tracked" ? (o === "true" ? "✓ Track quantity" : "✗ Don't track quantity") : o}</option>)}
+                            {(fieldDef.options || []).map(o => <option key={o} value={o}>{mod.field === "weightUnit" ? `${WEIGHT_UNIT_LABELS[o]} (${o.toLowerCase()})` : mod.field === "tracked" ? (o === "true" ? "✓ Track quantity" : "✗ Don't track quantity") : o}</option>)}
                           </select>
                         ) : (
                           <input
@@ -2697,6 +2753,15 @@ export default function BulkEdit() {
             </s-box>
           )}
 
+          {inventoryValidationErrors.length > 0 && (
+            <s-box padding="base">
+              <div role="alert" style={{ ...styles.card, border: "1px solid #d72c0d", color: "#d72c0d" }}>
+                <strong>Check cost / weight changes</strong>
+                {inventoryValidationErrors.map(message => <div key={message} style={{ marginTop: "6px", fontSize: "13px" }}>{message}</div>)}
+              </div>
+            </s-box>
+          )}
+
           {/* Live Preview */}
           {livePreview.length > 0 && (
             <s-box padding="base">
@@ -2720,9 +2785,9 @@ export default function BulkEdit() {
                         <span style={styles.badge("default")}>{getFieldDef(item.field)?.label || item.field}</span>
                       </div>
                       <div style={{ flex: 2, textAlign: "right", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                        <span style={{ textDecoration: "line-through", color: "#8c9196" }}>{formatValue(item.field, item.oldValue)}</span>
+                        <span style={{ textDecoration: "line-through", color: "#8c9196" }}>{formatValue(item.field, item.oldValue, item.oldUnit)}</span>
                         <span style={{ color: "#8c9196", margin: "0 4px" }}>→</span>
-                        <span style={{ fontWeight: 700, color: "#202223" }}>{formatValue(item.field, item.newValue)}</span>
+                        <span style={{ fontWeight: 700, color: "#202223" }}>{formatValue(item.field, item.newValue, item.newUnit)}</span>
                       </div>
                     </div>
                   ))}
@@ -2744,7 +2809,7 @@ export default function BulkEdit() {
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "8px" }}>
               <button style={styles.secondaryBtn} onClick={() => setStep(1)}>← Back</button>
               <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" }}>
-                {!canPreview && modifications.length > 0 && titleValidationErrors.length === 0 && (
+                {!canPreview && modifications.length > 0 && titleValidationErrors.length === 0 && inventoryValidationErrors.length === 0 && (
                   <span style={{ fontSize: "13px", color: "#d72c0d" }}>Enter a value for all modifications</span>
                 )}
                 <button style={{ ...styles.primaryBtn(canPreview), whiteSpace: "nowrap" }} onClick={() => canPreview && setStep(3)} disabled={!canPreview}>
@@ -2884,9 +2949,9 @@ export default function BulkEdit() {
                       <span style={styles.badge("default")}>{getFieldDef(c.field)?.label || c.field}</span>
                     </div>
                     <div style={{ flex: 2, textAlign: "right", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: "40%" }}>
-                      <span style={{ textDecoration: "line-through", color: "#8c9196", wordBreak: "break-all" }}>{formatValue(c.field, c.oldValue)}</span>
+                      <span style={{ textDecoration: "line-through", color: "#8c9196", wordBreak: "break-all" }}>{formatValue(c.field, c.oldValue, c.oldUnit)}</span>
                       <span style={{ color: "#8c9196", margin: "0 4px" }}>→</span>
-                      <span style={{ fontWeight: 700, color: "#202223", wordBreak: "break-all" }}>{formatValue(c.field, c.newValue)}</span>
+                      <span style={{ fontWeight: 700, color: "#202223", wordBreak: "break-all" }}>{formatValue(c.field, c.newValue, c.newUnit)}</span>
                     </div>
                   </div>
                 ))

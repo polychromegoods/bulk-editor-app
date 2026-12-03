@@ -1,3 +1,5 @@
+import { displayInventoryValue } from "./variant-inventory";
+
 // Shopify derives a variant title from its ordered selected option values.
 // Never send a writable `title` field for a ProductVariant.
 const SNAPSHOT_PREFIX = "variant-title:v1:";
@@ -52,7 +54,7 @@ export function decodeVariantTitle(value) {
 }
 
 export function displayHistoryValue(value) {
-  return decodeVariantTitle(value)?.title ?? value;
+  return decodeVariantTitle(value)?.title ?? displayInventoryValue(value);
 }
 
 export function variantUpdateErrors(result) {

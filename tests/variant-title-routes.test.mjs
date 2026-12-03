@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { decodeVariantTitle, encodeVariantTitle } from "../app/lib/variant-title.js";
+import { decodeInventoryValue, encodeInventoryValue } from "../app/lib/variant-inventory.js";
 
 const mocks = vi.hoisted(() => ({
   admin: { graphql: vi.fn() },
@@ -16,6 +17,7 @@ const mocks = vi.hoisted(() => ({
   step: 2,
   excluded: new Set(),
   loader: null,
+  mods: null,
   mod: { id: 1, field: "variantTitle", type: "find_replace", value: "15", value2: "20", caseInsensitive: true },
 }));
 
@@ -40,7 +42,7 @@ vi.mock("react", async (importOriginal) => {
       if (index === 4) initial = mocks.step;
       if (index === 6) initial = new Set(["p1"]);
       if (index === 7) initial = mocks.excluded;
-      if (index === 14) initial = [mocks.mod];
+      if (index === 14) initial = mocks.mods || [mocks.mod];
       return actual.useState(initial);
     },
   };
@@ -50,7 +52,8 @@ import BulkEdit, { action as bulkAction } from "../app/routes/app.bulk-edit.jsx"
 import { action as historyAction } from "../app/routes/app.history.jsx";
 
 const variant = (id, title) => ({
-  id, title, selectedOptions: [{ name: "Size", value: title }], price: "20.00", inventoryItem: { tracked: true },
+  id, title, product: { id: "p1" }, selectedOptions: [{ name: "Size", value: title }], price: "20.00",
+  inventoryItem: { id: `item-${id}`, tracked: true, unitCost: { amount: "2.00", currencyCode: "USD" }, measurement: { weight: { value: 1.25, unit: "KILOGRAMS" } } },
 });
 const original = variant("v15", "15 oz");
 const sibling = variant("v11", "11 oz");
@@ -68,11 +71,13 @@ function request(intent, payload) {
 }
 
 function mockShopify({ current = [original, sibling], saved = [changed], userErrors = [], topErrors = null } = {}) {
-  mocks.admin.graphql.mockImplementation(async (query) => {
+  mocks.admin.graphql.mockImplementation(async (query, { variables } = {}) => {
     if (query.includes("VariantTitleOptions")) return response({ data: { product: { variants: {
       nodes: current, pageInfo: { hasNextPage: false, endCursor: null },
     } } } });
     if (query.includes("VerifyVariantTitles")) return response({ data: { nodes: saved } });
+    if (query.includes("VariantInventoryBefore")) return response({ data: { nodes: current.filter(node => variables.ids.includes(node.id)) } });
+    if (query.includes("VerifyVariantInventory")) return response({ data: { nodes: saved.filter(node => variables.ids.includes(node.id)) } });
     if (query.includes("mutation productVariantsBulkUpdate")) return response(topErrors ? { errors: topErrors } : {
       data: { productVariantsBulkUpdate: { productVariants: saved, userErrors } },
     });
@@ -90,6 +95,8 @@ beforeEach(() => {
   mocks.hookIndex = 0;
   mocks.step = 2;
   mocks.excluded = new Set(["v11"]);
+  mocks.mods = null;
+  mocks.mod = { id: 1, field: "variantTitle", type: "find_replace", value: "15", value2: "20", caseInsensitive: true };
   mocks.authenticate.mockResolvedValue({ admin: mocks.admin, session: { shop: "test.myshopify.com" } });
   mocks.prisma.shopPlan.findUnique.mockResolvedValue({ plan: "unlimited" });
   mocks.prisma.bulkEdit.create.mockResolvedValue({ id: "run1" });
@@ -223,5 +230,161 @@ describe("actual History undo action", () => {
     expect(result.errors.join(" ")).toContain("changed since");
     expect(mutations()).toHaveLength(0);
     expect(mocks.prisma.priceHistory.create).not.toHaveBeenCalled();
+  });
+});
+
+describe("actual filtered-variant cost and weight editing", () => {
+  const inventoryEdit = (field, oldValue, newValue) => ({ ...change, field, oldValue, newValue, modificationType: "exact" });
+  function savedInventory(cost = "5.75", value = 12.5, unit = "GRAMS") {
+    return { ...original, inventoryItem: { ...original.inventoryItem, unitCost: { amount: cost, currencyCode: "USD" }, measurement: { weight: { value, unit } } } };
+  }
+
+  it("renders all requested fields and the four weight-unit choices in the actual editor", () => {
+    mocks.render = true;
+    mocks.mod = { id: 1, field: "weightUnit", type: "set", value: "GRAMS" };
+    const html = renderToStaticMarkup(React.createElement(BulkEdit));
+    expect(html).toContain('<option value="cost">Cost per item</option>');
+    expect(html).toContain('<option value="weight">Weight</option>');
+    expect(html).toContain('<option value="weightUnit" selected="">Weight Unit</option>');
+    for (const label of ["g (grams)", "kg (kilograms)", "oz (ounces)", "lb (pounds)"]) expect(html).toContain(label);
+    expect(html).toContain("Only selected variants are updated");
+    expect(html).not.toContain("11 oz");
+  });
+
+  it("previews and reviews cost, numeric weight and unit for only the matching included variant", () => {
+    mocks.render = true;
+    mocks.step = 3;
+    mocks.mods = [
+      { id: 1, field: "cost", type: "exact", value: "5.75" },
+      { id: 2, field: "weight", type: "exact", value: "12.5" },
+      { id: 3, field: "weightUnit", type: "set", value: "GRAMS" },
+    ];
+    const html = renderToStaticMarkup(React.createElement(BulkEdit));
+    expect(html).toContain("All Changes (3)");
+    expect(html).toContain("1.25 kg");
+    expect(html).toContain("12.5 g");
+    expect(html).toContain("$5.75");
+    expect(html).not.toContain("11 oz");
+    expect(html).not.toContain("NaN");
+  });
+
+  it("does not skip changing a blank cost to zero and displays it as not set beforehand", () => {
+    mocks.render = true;
+    mocks.step = 3;
+    mocks.mod = { id: 1, field: "cost", type: "exact", value: "0" };
+    mocks.loader.products[0].variants.edges[0].node = { ...original, inventoryItem: { ...original.inventoryItem, unitCost: null } };
+    const html = renderToStaticMarkup(React.createElement(BulkEdit));
+    expect(html).toContain("All Changes (1)");
+    expect(html).toContain("(not set)");
+    expect(html).toContain("$0.00");
+    expect(html).not.toContain("NaN");
+  });
+
+  it("sends cost, numeric weight, unit and tracking together without changing an excluded sibling", async () => {
+    const saved = savedInventory();
+    mockShopify({ current: [original, sibling], saved: [saved] });
+    const result = await bulkAction(request("execute", { changes: JSON.stringify([
+      inventoryEdit("cost", "2.00", "5.75"), inventoryEdit("weight", "1.25", "12.5"),
+      inventoryEdit("weightUnit", "KILOGRAMS", "GRAMS"), inventoryEdit("tracked", "true", "false"),
+    ]) }));
+    expect(result).toMatchObject({ successCount: 4, errorCount: 0 });
+    expect(mutations()).toHaveLength(1);
+    expect(mutations()[0][1].variables.variants).toEqual([{ id: "v15", inventoryItem: {
+      cost: "5.75", measurement: { weight: { value: 12.5, unit: "GRAMS" } }, tracked: false,
+    } }]);
+    const records = mocks.prisma.priceHistory.createMany.mock.calls[0][0].data;
+    for (const record of records.filter(record => record.changeType !== "tracked")) {
+      expect(decodeInventoryValue(record.oldPrice)).not.toBeNull();
+      expect(decodeInventoryValue(record.newPrice)).not.toBeNull();
+    }
+    expect(result.undoChanges).toHaveLength(4);
+  });
+
+  it("numeric weight alone preserves kg instead of forcing pounds", async () => {
+    mockShopify({ saved: [savedInventory("2.00", 8, "KILOGRAMS")] });
+    const result = await bulkAction(request("execute", { changes: JSON.stringify([inventoryEdit("weight", "1.25", "8")]) }));
+    expect(result).toMatchObject({ successCount: 1, errorCount: 0 });
+    expect(mutations()[0][1].variables.variants[0].inventoryItem).toEqual({ measurement: { weight: { value: 8, unit: "KILOGRAMS" } } });
+  });
+
+  it("weight unit alone preserves the number, without converting or touching cost", async () => {
+    mockShopify({ saved: [savedInventory("2.00", 1.25, "OUNCES")] });
+    const result = await bulkAction(request("execute", { changes: JSON.stringify([inventoryEdit("weightUnit", "KILOGRAMS", "OUNCES")]) }));
+    expect(result).toMatchObject({ successCount: 1, errorCount: 0 });
+    expect(mutations()[0][1].variables.variants[0].inventoryItem).toEqual({ measurement: { weight: { value: 1.25, unit: "OUNCES" } } });
+  });
+
+  it("cost-only adds a previously empty cost including zero without touching weight", async () => {
+    const current = { ...original, inventoryItem: { ...original.inventoryItem, unitCost: null } };
+    mockShopify({ current: [current, sibling], saved: [savedInventory("0.00", 1.25, "KILOGRAMS")] });
+    const result = await bulkAction(request("execute", { changes: JSON.stringify([inventoryEdit("cost", "", "0")]) }));
+    expect(result).toMatchObject({ successCount: 1, errorCount: 0 });
+    expect(mutations()[0][1].variables.variants[0].inventoryItem).toEqual({ cost: "0" });
+    expect(decodeInventoryValue(result.undoChanges[0].oldValue).value).toBeNull();
+  });
+
+  it("immediate undo restores exact original cost, number and unit in a single variant input", async () => {
+    const current = savedInventory();
+    mockShopify({ current: [current, sibling], saved: [original] });
+    const undoChanges = [
+      inventoryEdit("cost", encodeInventoryValue("cost", "2.00"), encodeInventoryValue("cost", "5.75")),
+      inventoryEdit("weight", encodeInventoryValue("weight", 1.25, "KILOGRAMS"), encodeInventoryValue("weight", 12.5, "GRAMS")),
+      inventoryEdit("weightUnit", encodeInventoryValue("weightUnit", 1.25, "KILOGRAMS"), encodeInventoryValue("weightUnit", 12.5, "GRAMS")),
+    ];
+    const result = await bulkAction(request("revert", { changes: JSON.stringify(undoChanges) }));
+    expect(result).toMatchObject({ success: true, successCount: 3, errorCount: 0 });
+    expect(mutations()[0][1].variables.variants).toEqual([{ id: "v15", inventoryItem: {
+      cost: "2.00", measurement: { weight: { value: 1.25, unit: "KILOGRAMS" } },
+    } }]);
+  });
+
+  it("History undo restores original cost and full weight snapshots, not a top-level variant weight", async () => {
+    mockShopify({ current: [savedInventory(), sibling], saved: [original] });
+    mocks.prisma.priceHistory.findMany.mockResolvedValue([
+      { ...change, changeType: "weightUnit", oldPrice: encodeInventoryValue("weightUnit", 1.25, "KILOGRAMS"), newPrice: encodeInventoryValue("weightUnit", 12.5, "GRAMS") },
+      { ...change, changeType: "weight", oldPrice: encodeInventoryValue("weight", 1.25, "KILOGRAMS"), newPrice: encodeInventoryValue("weight", 12.5, "GRAMS") },
+      { ...change, changeType: "cost", oldPrice: encodeInventoryValue("cost", "2.00"), newPrice: encodeInventoryValue("cost", "5.75") },
+    ]);
+    const result = await historyAction(request("revert_run", { bulkEditId: "run1" }));
+    expect(result).toMatchObject({ success: true, successCount: 3, errorCount: 0 });
+    expect(mutations()[0][1].variables.variants).toEqual([{ id: "v15", inventoryItem: {
+      measurement: { weight: { value: 1.25, unit: "KILOGRAMS" } }, cost: "2.00",
+    } }]);
+  });
+
+  it("can add an initial weight with an explicit unit, then undo back to an unset weight", async () => {
+    const blank = { ...original, inventoryItem: { ...original.inventoryItem, measurement: { weight: null } } };
+    const saved = savedInventory("2.00", 0, "GRAMS");
+    mockShopify({ current: [blank, sibling], saved: [saved] });
+    const result = await bulkAction(request("execute", { changes: JSON.stringify([
+      inventoryEdit("weight", "", "0"), inventoryEdit("weightUnit", "", "GRAMS"),
+    ]) }));
+    expect(result).toMatchObject({ successCount: 2, errorCount: 0 });
+    expect(mutations()[0][1].variables.variants[0].inventoryItem.measurement.weight).toEqual({ value: 0, unit: "GRAMS" });
+    mockShopify({ current: [saved, sibling], saved: [blank] });
+    const undone = await bulkAction(request("revert", { changes: JSON.stringify(result.undoChanges) }));
+    expect(undone).toMatchObject({ success: true, successCount: 2, errorCount: 0 });
+    expect(mutations().at(-1)[1].variables.variants[0].inventoryItem.measurement.weight).toBeNull();
+  });
+
+  it("reviews an initial zero weight plus explicit unit without skipping the numeric field", () => {
+    mocks.render = true;
+    mocks.step = 3;
+    mocks.mods = [{ id: 1, field: "weight", type: "exact", value: "0" }, { id: 2, field: "weightUnit", type: "set", value: "GRAMS" }];
+    mocks.loader.products[0].variants.edges[0].node = { ...original, inventoryItem: { ...original.inventoryItem, measurement: { weight: null } } };
+    const html = renderToStaticMarkup(React.createElement(BulkEdit));
+    expect(html).toContain("All Changes (2)");
+    expect(html).toContain("0 g");
+    expect(html).toContain("(not set)");
+    expect(html).not.toContain("Check cost / weight changes");
+  });
+
+  it("rejects stale cost before applying any other product fields", async () => {
+    const result = await bulkAction(request("execute", { changes: JSON.stringify([
+      inventoryEdit("cost", "1.00", "5"), { ...change, variantId: null, field: "title", oldValue: "Mug", newValue: "Cup" },
+    ]) }));
+    expect(result).toMatchObject({ successCount: 0, errorCount: 2 });
+    expect(result.errors[0].errors[0]).toContain("cost changed");
+    expect(mutations()).toHaveLength(0);
   });
 });
