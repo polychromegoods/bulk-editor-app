@@ -1,4 +1,5 @@
-import { useState, useEffect, useCallback, useMemo } from "react";
+import { activeRules, incompleteRules, isVariantRule, filterCatalog, snapshotSelection, validateReviewedScope, hasDuplicateChanges } from "../lib/bulk-edit-selection";
+import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { useLoaderData, useFetcher, useNavigate, useRouteError, isRouteErrorResponse, useRevalidator, useLocation } from "react-router";
 import { useAppBridge } from "@shopify/app-bridge-react";
 import { boundary } from "@shopify/shopify-app-react-router/server";
@@ -8,108 +9,28 @@ import { VARIANT_TITLE_FIELD, parseVariantTitle, titleFromOptions, variantUpdate
 import { prepareVariantTitleChanges, verifyVariantTitleChanges } from "../lib/variant-title.server";
 import { INVENTORY_EDIT_FIELDS, VARIANT_INVENTORY_FIELDS, WEIGHT_UNIT_LABELS } from "../lib/variant-inventory";
 import { prepareVariantInventoryChanges, mergeVariantInventoryInput, verifyVariantInventoryChanges } from "../lib/variant-inventory.server";
+import { buildShopifyCandidateQuery, hasActiveProductFilters, productFilterKey, isCurrentProductResponse, productCompletenessError, mergeProductPages, withoutCloneParameter, initialProductFilterRules } from "../lib/bulk-edit-acquisition";
+import { getBulkCatalogPage } from "../lib/bulk-catalog-query.server";
+import { preflightVariantPriceChanges } from "../lib/variant-price.server";
 
 export const loader = async ({ request }) => {
   const { admin, session } = await authenticate.admin(request);
   const url = new URL(request.url);
   const cursor = url.searchParams.get("cursor") || null;
   const loadAll = url.searchParams.get("loadAll") === "true";
-  const PAGE_SIZE = loadAll ? 250 : 50;
-
-  // Product query WITH weight (requires read_inventory scope)
-  const PRODUCTS_QUERY_WITH_WEIGHT = `#graphql
-    query ($first: Int!, $after: String, $includeCosts: Boolean!) {
-      products(first: $first, after: $after) {
-        pageInfo { hasNextPage endCursor }
-        edges {
-          node {
-            id title handle status productType vendor tags
-            featuredMedia { preview { image { url altText } } }
-            metafields(first: 50) {
-              edges {
-                node { namespace key value type }
-              }
-            }
-            variants(first: 100) {
-              edges {
-                node {
-                  id title price compareAtPrice sku barcode inventoryQuantity
-                  selectedOptions { name value }
-                  inventoryItem { id tracked unitCost @include(if: $includeCosts) { amount currencyCode } measurement { weight { value unit } } }
-                }
-              }
-            }
-          }
-        }
-      }
-    }`;
-
-  // Fallback query WITHOUT weight (if read_inventory scope not granted)
-  const PRODUCTS_QUERY_NO_WEIGHT = `#graphql
-    query ($first: Int!, $after: String, $includeCosts: Boolean!) {
-      products(first: $first, after: $after) {
-        pageInfo { hasNextPage endCursor }
-        edges {
-          node {
-            id title handle status productType vendor tags
-            featuredMedia { preview { image { url altText } } }
-            metafields(first: 50) {
-              edges {
-                node { namespace key value type }
-              }
-            }
-            variants(first: 100) {
-              edges {
-                node {
-                  id title price compareAtPrice sku barcode inventoryQuantity
-                  selectedOptions { name value }
-                  inventoryItem { id tracked unitCost @include(if: $includeCosts) { amount currencyCode } }
-                }
-              }
-            }
-          }
-        }
-      }
-    }`;
-
-  // Load products — either first page or all (for loadAll mode)
-  let allProducts = [];
-  let hasNextPage = true;
-  let endCursor = cursor;
-  let useWeightQuery = true;
-  let includeCosts = true;
-  let pagesLoaded = 0;
-  const maxPages = loadAll ? 100 : 1; // 1 page for initial load, all for loadAll
-
-  while (hasNextPage && pagesLoaded < maxPages) {
-    try {
-      const response = await admin.graphql(
-        useWeightQuery ? PRODUCTS_QUERY_WITH_WEIGHT : PRODUCTS_QUERY_NO_WEIGHT,
-        { variables: { first: PAGE_SIZE, after: endCursor, includeCosts } }
-      );
-      const data = await response.json();
-      if (data.errors?.length && includeCosts) { includeCosts = false; continue; }
-      if (data.errors && data.errors.length > 0 && useWeightQuery) {
-        console.warn("Weight query failed, falling back to no-weight query:", data.errors[0]?.message);
-        useWeightQuery = false;
-        continue;
-      }
-      const edges = data.data?.products?.edges || [];
-      allProducts = allProducts.concat(edges.map((e) => e.node));
-      hasNextPage = data.data?.products?.pageInfo?.hasNextPage || false;
-      endCursor = data.data?.products?.pageInfo?.endCursor || null;
-      pagesLoaded++;
-    } catch (err) {
-      if (includeCosts) { includeCosts = false; continue; }
-      if (useWeightQuery) {
-        console.warn("Weight query threw error, falling back to no-weight query:", err.message);
-        useWeightQuery = false;
-        continue;
-      }
-      throw err;
-    }
+  const requestId = url.searchParams.get("requestId") || null;
+  const sourceId = loadAll ? url.searchParams.get("sourceId") : crypto.randomUUID();
+  // Each fetch returns one complete product page. The browser requests the next
+  // cursor explicitly; no request hides a capped or partially loaded catalog.
+  const requestedSize = Number(url.searchParams.get("pageSize")) || (loadAll ? 100 : 50);
+  let products = [], hasNextPage = false, endCursor = cursor, sourceError = null, pageSize = requestedSize;
+  try {
+    ({products, hasNextPage, endCursor, pageSize} = await getBulkCatalogPage(admin, {first: requestedSize, after: cursor}));
+  } catch (err) {
+    console.error("[BulkEdit] Catalog page failed:", err.message);
+    sourceError = "The complete product and variant data could not be loaded. Reload before configuring an edit.";
   }
-  const products = allProducts;
+  if (loadAll) return {products, hasNextPage, endCursor, pageSize, sourceId, requestId, sourceError};
 
   const vendors = [...new Set(products.map((p) => p.vendor).filter(Boolean))].sort();
   const productTypes = [...new Set(products.map((p) => p.productType).filter(Boolean))].sort();
@@ -122,7 +43,7 @@ export const loader = async ({ request }) => {
     while (hasMoreTags) {
       const tagResp = await admin.graphql(`#graphql
         query ($first: Int!, $after: String) {
-          productTags(first: 250, after: $after) {
+          productTags(first: $first, after: $after) {
             edges { node }
             pageInfo { hasNextPage endCursor }
           }
@@ -176,6 +97,10 @@ export const loader = async ({ request }) => {
     orderBy: { createdAt: "desc" },
     take: 5,
   });
+  const cloneId = url.searchParams.get("clone");
+  const cloneEdit = cloneId
+    ? await prisma.bulkEdit.findFirst({ where: { id: cloneId, shop: session.shop } })
+    : null;
 
   // Get total product count
   const countResponse = await admin.graphql(`#graphql
@@ -209,6 +134,8 @@ export const loader = async ({ request }) => {
     shop: session.shop, recentEdits, metafieldDefinitions,
     currentPlan: plan, monthlyEdits, productsPerEdit,
     hasNextPage, endCursor, totalProductCount,
+    sourceId, requestId, pageSize, cloneEdit,
+    sourceError: sourceError || productCompletenessError(products, false),
   };
 };
 
@@ -217,13 +144,18 @@ export const loader = async ({ request }) => {
 // React Router throws an unrecoverable error that App Bridge catches as "Application Error".
 // By skipping revalidation on fetcher submissions, we keep the component alive so our
 // own error handling (networkError state, ErrorBoundary) can display a user-friendly message.
-export function shouldRevalidate({ formMethod, defaultShouldRevalidate }) {
+export function shouldRevalidate({ formMethod, currentUrl, nextUrl, defaultShouldRevalidate }) {
   // Only skip revalidation for POST/PUT/DELETE (action submissions)
   // Allow normal GET navigations to revalidate as usual
-  if (formMethod && formMethod !== "GET") {
+  if (formMethod && formMethod.toUpperCase() !== "GET") {
     return false;
   }
-  return defaultShouldRevalidate;
+  // Removing the consumed one-shot clone token must not reset the new draft.
+  if ((currentUrl?.searchParams.has("clone") || currentUrl?.searchParams.has("fromTitle"))
+      && !nextUrl?.searchParams.has("clone") && !nextUrl?.searchParams.has("fromTitle")
+      && currentUrl.pathname === nextUrl?.pathname
+      && withoutCloneParameter(currentUrl.search) === nextUrl.search) return false;
+  return defaultShouldRevalidate ?? true;
 }
 
 export const action = async ({ request }) => {
@@ -238,6 +170,14 @@ export const action = async ({ request }) => {
   const intent = formData.get("intent");
 
   if (intent === "execute") {
+    let changes, scope;
+    try {
+      changes = JSON.parse(formData.get("changes") || "null");
+      scope = JSON.parse(formData.get("selection") || "null");
+    } catch { /* Malformed and legacy requests fail closed below. */ }
+    if (!validateReviewedScope(scope, changes)) {
+      return { success: false, successCount: 0, errorCount: 1, totalProducts: 0, undoChanges: [], errors: [{ product: "Selection expired", errors: ["Nothing was applied. Reload Bulk Editor, reselect your products and variants, and review the new edit."] }] };
+    }
     let shopPlan = await prisma.shopPlan.findUnique({ where: { shop: session.shop } });
     if (!shopPlan) {
       shopPlan = await prisma.shopPlan.create({ data: { shop: session.shop } });
@@ -248,15 +188,12 @@ export const action = async ({ request }) => {
     const productsPerEdit = PRODUCTS_PER_EDIT[plan] || 15;
 
     // Check product count limit for free tier
-    const changesPreCheck = JSON.parse(formData.get("changes") || "[]");
-    const uniqueProducts = new Set(changesPreCheck.map(c => c.productId));
+    const uniqueProducts = new Set(changes.map(c => c.productId));
     if (productsPerEdit !== Infinity && uniqueProducts.size > productsPerEdit) {
       return { success: false, limitReached: true, currentPlan: plan, productsPerEdit, productsAttempted: uniqueProducts.size };
     }
 
-    const changesRaw = formData.get("changes");
     const editName = formData.get("editName") || "Bulk Edit";
-    const changes = JSON.parse(changesRaw);
 
     let successCount = 0;
     let errorCount = 0;
@@ -279,6 +216,7 @@ export const action = async ({ request }) => {
         const productLevelChanges = productChanges.filter(c => ["title", "handle", "vendor", "productType", "status", "tags", "templateSuffix"].includes(c.field));
         const inventoryQuantityChanges = productChanges.filter(c => c.field === "inventoryQuantity");
         const variantLevelChanges = productChanges.filter(c => ["variantTitle", "price", "compareAtPrice", "sku", "barcode", "weight", "weightUnit", "cost", "taxable", "tracked"].includes(c.field));
+        await preflightVariantPriceChanges(admin, productId, variantLevelChanges);
         // Validate title edits against fresh options and ALL siblings before any
         // write for this product. Never rename unselected variants or option names.
         const titlePlans = await prepareVariantTitleChanges(admin, productId,
@@ -671,95 +609,22 @@ export const action = async ({ request }) => {
   }
 
   if (intent === "search_products") {
-    // Server-side product search using Shopify's query parameter
-    const searchQuery = formData.get("query") || "";
-    const SEARCH_QUERY_WITH_WEIGHT = `#graphql
-      query ($first: Int!, $after: String, $query: String, $includeCosts: Boolean!) {
-        products(first: $first, after: $after, query: $query) {
-          pageInfo { hasNextPage endCursor }
-          edges {
-            node {
-              id title handle status productType vendor tags
-              featuredMedia { preview { image { url altText } } }
-              metafields(first: 50) {
-                edges {
-                  node { namespace key value type }
-                }
-              }
-              variants(first: 100) {
-                edges {
-                  node {
-                    id title price compareAtPrice sku barcode inventoryQuantity
-                    selectedOptions { name value }
-                    inventoryItem { id tracked unitCost @include(if: $includeCosts) { amount currencyCode } measurement { weight { value unit } } }
-                  }
-                }
-              }
-            }
-          }
-        }
-      }`;
-    const SEARCH_QUERY_NO_WEIGHT = `#graphql
-      query ($first: Int!, $after: String, $query: String, $includeCosts: Boolean!) {
-        products(first: $first, after: $after, query: $query) {
-          pageInfo { hasNextPage endCursor }
-          edges {
-            node {
-              id title handle status productType vendor tags
-              featuredMedia { preview { image { url altText } } }
-              metafields(first: 50) {
-                edges {
-                  node { namespace key value type }
-                }
-              }
-              variants(first: 100) {
-                edges {
-                  node {
-                    id title price compareAtPrice sku barcode inventoryQuantity
-                    selectedOptions { name value }
-                    inventoryItem { id tracked unitCost @include(if: $includeCosts) { amount currencyCode } }
-                  }
-                }
-              }
-            }
-          }
-        }
-      }`;
-
-    let searchProducts = [];
-    let hasNextPage = true;
-    let endCursor = null;
-    let useWeight = true;
-    let includeCosts = true;
-    let pages = 0;
-    const maxPages = 10; // up to 2500 products
-
-    while (hasNextPage && pages < maxPages) {
-      try {
-        const resp = await admin.graphql(
-          useWeight ? SEARCH_QUERY_WITH_WEIGHT : SEARCH_QUERY_NO_WEIGHT,
-          { variables: { first: 250, after: endCursor, query: searchQuery || null, includeCosts } }
-        );
-        const d = await resp.json();
-        if (d.errors?.length && includeCosts) { includeCosts = false; continue; }
-        if (d.errors && d.errors.length > 0 && useWeight) {
-          useWeight = false;
-          continue;
-        }
-        const edges = d.data?.products?.edges || [];
-        searchProducts = searchProducts.concat(edges.map(e => e.node));
-        hasNextPage = d.data?.products?.pageInfo?.hasNextPage || false;
-        endCursor = d.data?.products?.pageInfo?.endCursor || null;
-        pages++;
-      } catch (err) {
-        if (includeCosts) { includeCosts = false; continue; }
-        if (useWeight) { useWeight = false; continue; }
-        console.error("[BulkEdit] Search error:", err.message);
-        break;
-      }
+    const requestId = String(formData.get("requestId") || "");
+    const sourceId = String(formData.get("sourceId") || "");
+    const filterKey = String(formData.get("filterKey") || "");
+    const cursor = String(formData.get("cursor") || "") || null;
+    const first = Number(formData.get("pageSize")) || 100;
+    let searchProducts = [], hasNextPage = false, endCursor = cursor, searchError = null, pageSize = first;
+    try {
+      ({products: searchProducts, hasNextPage, endCursor, pageSize} = await getBulkCatalogPage(admin, {first, after: cursor}));
+    } catch (err) {
+      console.error("[BulkEdit] Search error:", err.message);
+      searchError = "The complete product and variant data could not be loaded. Retry before configuring an edit.";
     }
-
-    return { success: true, intent: "search_products", products: searchProducts, totalFound: searchProducts.length };
+    const error = searchError || productCompletenessError(searchProducts, false);
+    return { success: !error, intent: "search_products", products: searchProducts,
+      totalFound: searchProducts.length, requestId, sourceId, filterKey,
+      hasNextPage, endCursor, pageSize, complete: !error && !hasNextPage, error };
   }
 
   if (intent === "revert") {
@@ -1055,6 +920,9 @@ function getFieldDef(fieldValue, allFields) {
    FILTER DEFINITIONS
    ═══════════════════════════════════════════════════════════════ */
 
+const EMPTY_PRODUCTS = [];
+const EMPTY_VARIANTS = new Set();
+
 const FILTER_FIELDS = [
   { value: "title", label: "Title", type: "text" },
   { value: "handle", label: "Handle (URL)", type: "text" },
@@ -1117,97 +985,6 @@ function getOperatorsForField(fieldValue) {
   if (field.type === "number") return NUMBER_OPERATORS;
   if (field.type === "select") return SELECT_OPERATORS;
   return TEXT_OPERATORS;
-}
-
-function evaluateFilter(product, rule) {
-  let value;
-  // Handle metafield filters
-  if (rule.field.startsWith("metafield::")) {
-    const parts = rule.field.split("::");
-    const namespace = parts[1];
-    const key = parts[2];
-    const mfEdges = product.metafields?.edges || [];
-    const mf = mfEdges.find(e => e.node.namespace === namespace && e.node.key === key);
-    value = mf?.node?.value || "";
-  } else {
-    switch (rule.field) {
-      case "price":
-        value = product.variants?.edges?.[0]?.node?.price || "";
-        break;
-      case "compareAtPrice":
-        value = product.variants?.edges?.[0]?.node?.compareAtPrice || "";
-        break;
-      case "inventoryQuantity":
-        value = String(product.variants?.edges?.[0]?.node?.inventoryQuantity ?? "");
-        break;
-      case "sku":
-        value = product.variants?.edges?.[0]?.node?.sku || "";
-        break;
-      case "weight":
-        value = String(product.variants?.edges?.[0]?.node?.inventoryItem?.measurement?.weight?.value ?? "0");
-        break;
-      case "tracked":
-        value = product.variants?.edges?.[0]?.node?.inventoryItem?.tracked ? "true" : "false";
-        break;
-      case "templateSuffix":
-        value = product.templateSuffix || "";
-        break;
-      case "variantTitle": {
-        // Check each variant title individually (not joined) for proper matching
-        const variantTitles = (product.variants?.edges || []).map(e => e.node?.title || "");
-        const rvNorm = String(rule.value || "").toLowerCase().replace(/\s+/g, "");
-        const rv2Norm = String(rule.value2 || "").toLowerCase().replace(/\s+/g, "");
-        switch (rule.operator) {
-          case "contains":
-            return variantTitles.some(t => t.toLowerCase().replace(/\s+/g, "").includes(rvNorm));
-          case "not_contains":
-            return !variantTitles.some(t => t.toLowerCase().replace(/\s+/g, "").includes(rvNorm));
-          case "equals":
-            return variantTitles.some(t => t.toLowerCase().replace(/\s+/g, "") === rvNorm);
-          case "not_equals":
-            return !variantTitles.some(t => t.toLowerCase().replace(/\s+/g, "") === rvNorm);
-          case "starts_with":
-            return variantTitles.some(t => t.toLowerCase().replace(/\s+/g, "").startsWith(rvNorm));
-          case "ends_with":
-            return variantTitles.some(t => t.toLowerCase().replace(/\s+/g, "").endsWith(rvNorm));
-          case "is_empty":
-            return variantTitles.every(t => !t || t === "Default Title");
-          case "is_not_empty":
-            return variantTitles.some(t => t && t !== "Default Title");
-          default:
-            return true;
-        }
-      }
-      case "tags":
-        value = (product.tags || []).join(", ");
-        break;
-      default:
-        value = product[rule.field] || "";
-    }
-  }
-
-  const v = String(value).toLowerCase();
-  const rv = String(rule.value || "").toLowerCase();
-  const rv2 = String(rule.value2 || "").toLowerCase();
-
-  switch (rule.operator) {
-    case "contains": return v.includes(rv);
-    case "not_contains": return !v.includes(rv);
-    case "equals": return rule.field === "price" || rule.field === "compareAtPrice" || rule.field === "inventoryQuantity"
-      ? parseFloat(value) === parseFloat(rule.value) : v === rv;
-    case "not_equals": return rule.field === "price" || rule.field === "compareAtPrice" || rule.field === "inventoryQuantity"
-      ? parseFloat(value) !== parseFloat(rule.value) : v !== rv;
-    case "starts_with": return v.startsWith(rv);
-    case "ends_with": return v.endsWith(rv);
-    case "is_empty": return !value || value === "";
-    case "is_not_empty": return value && value !== "";
-    case "greater_than": return parseFloat(value) > parseFloat(rule.value);
-    case "less_than": return parseFloat(value) < parseFloat(rule.value);
-    case "greater_or_equal": return parseFloat(value) >= parseFloat(rule.value);
-    case "less_or_equal": return parseFloat(value) <= parseFloat(rule.value);
-    case "between": return parseFloat(value) >= parseFloat(rule.value) && parseFloat(value) <= parseFloat(rv2);
-    default: return true;
-  }
 }
 
 /* ═══════════════════════════════════════════════════════════════
@@ -1285,11 +1062,19 @@ const styles = {
 
 export default function BulkEdit() {
   const loaderData = useLoaderData();
+  const location = useLocation();
+  const wizardKey = location.state?.bulkEditWizardKey || location.key;
+  return <BulkEditWizard key={`${loaderData.shop}:${wizardKey}`} />;
+}
+
+function BulkEditWizard() {
+  const loaderData = useLoaderData();
   const fetcher = useFetcher();
   const loadMoreFetcher = useFetcher();
   const navigate = useNavigate();
   const shopify = useAppBridge();
   const location = useLocation();
+  const revalidator = useRevalidator();
 
   const { vendors, productTypes, allTags, collections, shop, recentEdits, currentPlan, monthlyEdits, productsPerEdit, totalProductCount, metafieldDefinitions } = loaderData;
 
@@ -1318,15 +1103,10 @@ export default function BulkEdit() {
 
   const [step, setStep] = useState(1);
 
-  // Reset to step 1 when navigating to this route from sidebar (location key changes)
-  useEffect(() => {
-    setStep(1);
-  }, [location.key]);
-
   // Step 1 state
-  const [filterRules, setFilterRules] = useState([{ id: 1, field: "title", operator: "contains", value: "", value2: "" }]);
+  const [filterRules, setFilterRules] = useState(() => initialProductFilterRules(location.search));
   const [selectedIds, setSelectedIds] = useState(new Set());
-  const [excludedVariantIds, setExcludedVariantIds] = useState(new Set()); // variants to skip when variant filter is active
+  const [checkedVariants, setCheckedVariants] = useState(new Set()); // positive membership only
   const [expandedProducts, setExpandedProducts] = useState(new Set()); // products showing variant list
   const [isSearching, setIsSearching] = useState(false);
   const [serverFilteredProducts, setServerFilteredProducts] = useState(null);
@@ -1345,130 +1125,131 @@ export default function BulkEdit() {
   const [showConfirmDialog, setShowConfirmDialog] = useState(false);
   const [networkError, setNetworkError] = useState(null);
   // Progress tracking
-  const [executionProgress, setExecutionProgress] = useState(null); // { completed, total, currentProduct, errors }
+  const [executionProgress, setExecutionProgress] = useState(null);
+  const [lockedSelection, setLockedSelection] = useState(function initialLockedSelection() { return null; });
 
-  // Load all remaining products
+  // A complete, unfiltered candidate snapshot is reusable for every rule in
+  // this wizard. Shopify token search must not prune substring/variant matches.
+  const sourceRef = useRef(loaderData.sourceId || `${shop || "shop"}:initial`);
+  const sourceId = sourceRef.current;
+  const pageSizeRef = useRef(loaderData.pageSize || 50);
+  const pendingSearch = useRef(null);
+  const pendingLoad = useRef(null);
+  const [productSourceError, setProductSourceError] = useState(loaderData.sourceError || null);
+  const activeProductFilters = hasActiveProductFilters(filterRules);
+  const isProductSourcePending = isLoadingMore || isSearching || !!productSourceError
+    || (activeProductFilters && hasMore)
+    || (step === 1 && loaderData.sourceId && loaderData.sourceId !== sourceId);
+  const unfinishedFilters = incompleteRules(filterRules);
+  const selectionBlocked = isProductSourcePending || unfinishedFilters;
+
+  const buildShopifyQuery = useCallback(buildShopifyCandidateQuery, []);
+
+  // A read revalidation refreshes Step 1 only. Configure/Review keep their
+  // frozen plan, including after Apply. Navigations remount via the wrapper.
+  useEffect(() => {
+    if (step !== 1 || !loaderData.sourceId || loaderData.sourceId === sourceRef.current) return;
+    sourceRef.current = loaderData.sourceId;
+    pageSizeRef.current = loaderData.pageSize || 50;
+    pendingSearch.current = null;
+    pendingLoad.current = null;
+    setAllProducts(loaderData.products);
+    setHasMore(!!loaderData.hasNextPage);
+    setNextCursor(loaderData.endCursor || null);
+    setIsLoadingMore(false);
+    setIsSearching(false);
+    setServerFilteredProducts(null);
+    setProductSourceError(loaderData.sourceError || null);
+    clearCheckedTargets();
+  }, [loaderData.sourceId, step]);
+
+  // Load-all is an explicit unfiltered source extension. It carries identity so
+  // a retained fetcher result cannot be appended to a fresh wizard snapshot.
   const loadAllProducts = () => {
-    if (!hasMore || isLoadingMore) return;
+    if (!hasMore || isLoadingMore || pendingSearch.current) return;
+    const requestId = crypto.randomUUID();
+    pendingLoad.current = { requestId, sourceId };
+    setProductSourceError(null);
+    setIsSearching(false);
     setIsLoadingMore(true);
-    loadMoreFetcher.load(`/app/bulk-edit?loadAll=true&cursor=${nextCursor || ""}`);
+    const params = new URLSearchParams({ loadAll: "true", cursor: nextCursor || "", requestId, sourceId, pageSize: String(pageSizeRef.current) });
+    loadMoreFetcher.load(`/app/bulk-edit?${params}`);
   };
 
-  // Handle load more response
   useEffect(() => {
-    if (loadMoreFetcher.data && loadMoreFetcher.state === "idle") {
-      const newProducts = loadMoreFetcher.data.products || [];
-      setAllProducts(prev => {
-        const existingIds = new Set(prev.map(p => p.id));
-        const unique = newProducts.filter(p => !existingIds.has(p.id));
-        return [...prev, ...unique];
-      });
-      setHasMore(loadMoreFetcher.data.hasNextPage || false);
-      setNextCursor(loadMoreFetcher.data.endCursor || null);
-      setIsLoadingMore(false);
+    const result = loadMoreFetcher.data;
+    if (loadMoreFetcher.state !== "idle" || !isCurrentProductResponse(result, pendingLoad.current, sourceRef.current)) return;
+    pendingLoad.current = null;
+    if (result.pageSize) pageSizeRef.current = result.pageSize;
+    setAllProducts(prev => mergeProductPages(prev, result.products));
+    setHasMore(!!result.hasNextPage);
+    setNextCursor(result.endCursor || null);
+    setProductSourceError(result.sourceError || null);
+    if (!result.sourceError && result.hasNextPage) {
+      const requestId = crypto.randomUUID();
+      const activeSourceId = sourceRef.current;
+      pendingLoad.current = { requestId, sourceId: activeSourceId };
+      const params = new URLSearchParams({ loadAll: "true", cursor: result.endCursor || "", requestId, sourceId: activeSourceId });
+      if (result.pageSize) params.set("pageSize", String(result.pageSize));
+      loadMoreFetcher.load(`/app/bulk-edit?${params}`);
+      return;
     }
+    setIsLoadingMore(false);
   }, [loadMoreFetcher.data, loadMoreFetcher.state]);
 
-  // Handle server-side search response
+  // Search scans the authorized catalog one page at a time, starting after the
+  // already loaded page. Each response belongs to the source, not an obsolete
+  // query. Local filters are always applied to the current rule set by catalog.
   useEffect(() => {
-    if (searchFetcher.state === "idle" && searchFetcher.data) {
-      // Clear searching state whenever fetcher returns to idle with data
-      if (searchFetcher.data.intent === "search_products") {
-        setServerFilteredProducts(searchFetcher.data.products || []);
-      }
-      setIsSearching(false);
-    }
-  }, [searchFetcher.data, searchFetcher.state]);
-
-  // Safety timeout: if searching takes more than 15 seconds, stop the spinner
-  useEffect(() => {
-    if (!isSearching) return;
-    const timeout = setTimeout(() => {
-      setIsSearching(false);
-    }, 15000);
-    return () => clearTimeout(timeout);
-  }, [isSearching]);
-
-  // Build Shopify query string from filter rules and trigger server-side search
-  const buildShopifyQuery = useCallback((rules) => {
-    const parts = [];
-    for (const rule of rules) {
-      if (!rule.value && !["is_empty", "is_not_empty"].includes(rule.operator)) continue;
-      const val = rule.value || "";
-      switch (rule.field) {
-        case "tags":
-          if (rule.operator === "contains" || rule.operator === "equals") parts.push(`tag:${val}`);
-          else if (rule.operator === "not_contains" || rule.operator === "not_equals") parts.push(`-tag:${val}`);
-          break;
-        case "title":
-          if (rule.operator === "equals") parts.push(`title:"${val}"`);
-          else if (rule.operator === "contains") parts.push(`title:*${val}*`);
-          else if (rule.operator === "not_contains") parts.push(`-title:*${val}*`);
-          break;
-        case "vendor":
-          if (rule.operator === "equals") parts.push(`vendor:"${val}"`);
-          else if (rule.operator === "contains") parts.push(`vendor:*${val}*`);
-          else if (rule.operator === "not_equals") parts.push(`-vendor:"${val}"`);
-          break;
-        case "productType":
-          if (rule.operator === "equals") parts.push(`product_type:"${val}"`);
-          else if (rule.operator === "contains") parts.push(`product_type:*${val}*`);
-          else if (rule.operator === "not_equals") parts.push(`-product_type:"${val}"`);
-          break;
-        case "status":
-          if (rule.operator === "equals") parts.push(`status:${val.toLowerCase()}`);
-          else if (rule.operator === "not_equals") parts.push(`-status:${val.toLowerCase()}`);
-          break;
-        case "sku":
-          if (rule.operator === "contains" || rule.operator === "equals") parts.push(`sku:${val}`);
-          break;
-        case "price":
-          if (rule.operator === "equals") parts.push(`variants.price:${val}`);
-          else if (rule.operator === "greater_than") parts.push(`variants.price:>${val}`);
-          else if (rule.operator === "less_than") parts.push(`variants.price:<${val}`);
-          else if (rule.operator === "greater_or_equal") parts.push(`variants.price:>=${val}`);
-          else if (rule.operator === "less_or_equal") parts.push(`variants.price:<=${val}`);
-          break;
-        case "inventoryQuantity":
-          if (rule.operator === "equals") parts.push(`inventory_total:${val}`);
-          else if (rule.operator === "greater_than") parts.push(`inventory_total:>${val}`);
-          else if (rule.operator === "less_than") parts.push(`inventory_total:<${val}`);
-          break;
-        default:
-          // For fields without direct Shopify query support, fall back to client-side
-          break;
-      }
-    }
-    return parts.join(" AND ");
-  }, []);
-
-  // Trigger server-side search when filter rules change (debounced)
-  useEffect(() => {
-    if (filterRules.length === 0) {
-      setServerFilteredProducts(null);
+    const result = searchFetcher.data;
+    if (searchFetcher.state !== "idle" || !isCurrentProductResponse(result, pendingSearch.current, sourceRef.current)) return;
+    pendingSearch.current = null;
+    if (result.pageSize) pageSizeRef.current = result.pageSize;
+    if (!result.success || result.error) {
+      setProductSourceError(result.error || "Product search failed. Retry before configuring an edit.");
       setIsSearching(false);
       return;
     }
-    // Only search if all rules have values (or are empty/not-empty operators)
-    const allValid = filterRules.every(r => r.value || ["is_empty", "is_not_empty"].includes(r.operator));
-    if (!allValid) return;
+    setAllProducts(prev => mergeProductPages(prev, result.products));
+    setServerFilteredProducts(null);
+    setHasMore(!!result.hasNextPage);
+    setNextCursor(result.endCursor || null);
+    setProductSourceError(null);
+    setIsSearching(false);
+  }, [searchFetcher.data, searchFetcher.state]);
 
-    const query = buildShopifyQuery(filterRules);
-    if (query) {
-      setIsSearching(true);
-      const timer = setTimeout(() => {
-        searchFetcher.submit(
-          { intent: "search_products", query },
-          { method: "POST" }
-        );
-      }, 500); // 500ms debounce
-      return () => clearTimeout(timer);
-    } else {
-      // If we can't build a Shopify query (unsupported field combos), fall back to client-side
-      setServerFilteredProducts(null);
+  useEffect(() => {
+    if (!activeProductFilters || !hasMore || isLoadingMore || productSourceError || pendingSearch.current) return;
+    setIsSearching(true);
+    const timer = setTimeout(() => {
+      const requestId = crypto.randomUUID();
+      pendingSearch.current = { requestId, sourceId };
+      searchFetcher.submit({ intent: "search_products", query: buildShopifyQuery(),
+        cursor: nextCursor || "", requestId, sourceId, pageSize: String(pageSizeRef.current), filterKey: productFilterKey(filterRules) }, { method: "POST" });
+    }, 500);
+    return () => { clearTimeout(timer); };
+  }, [activeProductFilters, hasMore, nextCursor, isLoadingMore, productSourceError, sourceId]);
+
+  // Timeouts fail closed. A delayed response cannot clear the error or silently
+  // become a valid source after the user has retried or started another edit.
+  useEffect(() => {
+    if (!isSearching && !isLoadingMore) return;
+    const timer = setTimeout(() => {
+      pendingSearch.current = null;
+      pendingLoad.current = null;
       setIsSearching(false);
-    }
-  }, [filterRules]);
+      setIsLoadingMore(false);
+      setProductSourceError("Loading products timed out. Retry before configuring an edit.");
+    }, 30000);
+    return () => clearTimeout(timer);
+  }, [isSearching, isLoadingMore, nextCursor]);
+
+  // Clearing filters cancels a pending debounce, but a catalog page already in
+  // flight may still be safely merged: it is never a filtered search result.
+  useEffect(() => {
+    if (!activeProductFilters && !pendingSearch.current) setIsSearching(false);
+    setServerFilteredProducts(null);
+  }, [activeProductFilters]);
 
   // Update tag suggestions when typing in a tag filter
   const updateTagSuggestions = useCallback((value) => {
@@ -1478,12 +1259,18 @@ export default function BulkEdit() {
     setTagSuggestions(matches);
   }, [allTags]);
 
-  // Clone support: check URL for clone parameter
+  const consumedClone = useRef(false);
+  // Consume the URL handoff, not browser storage or prior wizard state. The
+  // replacement entry retains only a key, never product IDs or modifications.
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
+    const params = new URLSearchParams(location.search);
     const cloneId = params.get("clone");
-    if (cloneId && recentEdits) {
-      const editToClone = recentEdits.find(e => e.id === cloneId);
+    if ((cloneId || params.has("fromTitle")) && !consumedClone.current) {
+      consumedClone.current = true;
+      navigate({ pathname: location.pathname, search: withoutCloneParameter(location.search) }, {
+        replace: true, state: { bulkEditWizardKey: location.state?.bulkEditWizardKey || location.key },
+      });
+      const editToClone = cloneId && (loaderData.cloneEdit || recentEdits?.find(e => e.id === cloneId));
       if (editToClone && editToClone.changes) {
         try {
           const changes = JSON.parse(editToClone.changes);
@@ -1508,15 +1295,23 @@ export default function BulkEdit() {
   }, []);
 
   // ── Filter rule management ──
+  const clearCheckedTargets = () => {
+    setSelectedIds(new Set());
+    setCheckedVariants(new Set());
+    setExpandedProducts(new Set());
+    setLockedSelection(null);
+  };
   const addFilterRule = () => {
-    setFilterRules((prev) => [...prev, { id: Date.now(), field: "title", operator: "contains", value: "", value2: "" }]);
+    clearCheckedTargets();
+    setFilterRules((prev) => [...prev, { id: Date.now(), field: "title", operator: "contains", value: "", value2: "", required: true }]);
   };
 
   const updateFilterRule = (id, key, val) => {
+    clearCheckedTargets();
     setFilterRules((prev) =>
       prev.map((r) => {
         if (r.id !== id) return r;
-        const updated = { ...r, [key]: val };
+        const updated = { ...r, [key]: val, required: true };
         if (key === "field") {
           const ops = getOperatorsForField(val);
           updated.operator = ops[0]?.value || "contains";
@@ -1532,113 +1327,58 @@ export default function BulkEdit() {
     );
   };
 
-  const removeFilterRule = (id) => setFilterRules((prev) => prev.filter((r) => r.id !== id));
+  const removeFilterRule = (id) => { clearCheckedTargets(); setFilterRules(prev => prev.filter(r => r.id !== id)); };
   const clearAllFilters = () => {
+    clearCheckedTargets();
     setFilterRules([]);
     setServerFilteredProducts(null);
-    setIsSearching(false);
     setTagSuggestions([]);
     setShowTagSuggestions(null);
   };
 
-  // Filtered products — use server results when available, otherwise client-side
-  const filtered = useMemo(() => {
-    if (serverFilteredProducts !== null) {
-      // Server-side results from Shopify, but Shopify's query can return fuzzy matches.
-      // Apply ALL filter rules client-side to ensure exact matching (especially for vendor/title equals).
-      return serverFilteredProducts.filter(p => {
-        for (const rule of filterRules) {
-          if (!evaluateFilter(p, rule)) return false;
-        }
-        return true;
-      });
-    }
-    return products.filter((p) => {
-      for (const rule of filterRules) {
-        if (!evaluateFilter(p, rule)) return false;
+  // Freeze positive product/variant membership at Continue. Later searches,
+  // pagination or revalidation cannot change the plan on Configure or Review.
+  const catalog = useMemo(() => filterCatalog(serverFilteredProducts ?? products, filterRules), [serverFilteredProducts, products, filterRules]);
+  const filtered = catalog.rows;
+  const draftSelection = useMemo(() => snapshotSelection(catalog, selectedIds, checkedVariants), [catalog, selectedIds, checkedVariants]);
+  const effectiveSelection = step === 1 ? draftSelection : lockedSelection;
+  const selected = effectiveSelection?.selected ?? EMPTY_PRODUCTS;
+  const excludedVariantIds = effectiveSelection?.excluded ?? EMPTY_VARIANTS;
+  const totalVariants = effectiveSelection?.count ?? 0;
+  const allChecked = filtered.length > 0 && draftSelection.count === catalog.matchIds.size;
+  const configure = () => {
+    if (!canConfigure || step !== 1) return;
+    setLockedSelection({ ...draftSelection, rules: activeRules(filterRules) });
+    setStep(2);
+  };
+  const toggleProduct = product => {
+    if (selectionBlocked) return;
+    const removing = selectedIds.has(product.id);
+    setSelectedIds(prev => { const next = new Set(prev); if (removing) next.delete(product.id); else next.add(product.id); return next; });
+    setCheckedVariants(prev => {
+      const next = new Set(prev);
+      for (const {node} of product.variants.edges) {
+        if (removing) next.delete(node.id); else if (catalog.matchIds.has(node.id)) next.add(node.id);
       }
-      return true;
-    });
-  }, [products, filterRules, serverFilteredProducts]);
-
-  const selected = useMemo(() => filtered.filter((p) => selectedIds.has(p.id)), [filtered, selectedIds]);
-
-  // Detect if a variant title filter is active
-  const variantTitleFilter = useMemo(() => {
-    return filterRules.find(r => r.field === "variantTitle" && r.value && !["is_empty", "is_not_empty"].includes(r.operator));
-  }, [filterRules]);
-
-  // Helper: check if a single variant matches the active variant title filter
-  const variantMatchesFilter = useCallback((variantTitle) => {
-    if (!variantTitleFilter) return true;
-    const vNorm = (variantTitle || "").toLowerCase().replace(/\s+/g, "");
-    const rvNorm = String(variantTitleFilter.value || "").toLowerCase().replace(/\s+/g, "");
-    switch (variantTitleFilter.operator) {
-      case "contains": return vNorm.includes(rvNorm);
-      case "not_contains": return !vNorm.includes(rvNorm);
-      case "equals": return vNorm === rvNorm;
-      case "not_equals": return vNorm !== rvNorm;
-      case "starts_with": return vNorm.startsWith(rvNorm);
-      case "ends_with": return vNorm.endsWith(rvNorm);
-      default: return true;
-    }
-  }, [variantTitleFilter]);
-
-  // Count only included variants (not excluded)
-  const totalVariants = useMemo(() => {
-    return selected.reduce((s, p) => {
-      const variants = p.variants?.edges || [];
-      return s + variants.filter(e => !excludedVariantIds.has(e.node.id)).length;
-    }, 0);
-  }, [selected, excludedVariantIds]);
-
-  // Auto-exclude non-matching variants when variant title filter changes
-  useEffect(() => {
-    if (!variantTitleFilter) {
-      setExcludedVariantIds(new Set());
-      return;
-    }
-    const newExcluded = new Set();
-    for (const product of filtered) {
-      for (const edge of product.variants?.edges || []) {
-        if (!variantMatchesFilter(edge.node.title)) {
-          newExcluded.add(edge.node.id);
-        }
-      }
-    }
-    setExcludedVariantIds(newExcluded);
-  }, [variantTitleFilter, filtered, variantMatchesFilter]);
-
-  const toggleProduct = (id) => {
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      next.has(id) ? next.delete(id) : next.add(id);
       return next;
     });
+    if (!removing && catalog.hasVariantRules) setExpandedProducts(prev => new Set(prev).add(product.id));
   };
-
-  const toggleVariant = (variantId) => {
-    setExcludedVariantIds((prev) => {
-      const next = new Set(prev);
-      next.has(variantId) ? next.delete(variantId) : next.add(variantId);
-      return next;
-    });
+  const toggleVariant = (product, id) => {
+    if (selectionBlocked || !catalog.matchIds.has(id)) return;
+    const next = new Set(checkedVariants);
+    if (next.has(id)) next.delete(id); else next.add(id);
+    setCheckedVariants(next);
+    const stillSelected = product.variants.edges.some(({node}) => next.has(node.id) && catalog.matchIds.has(node.id));
+    setSelectedIds(prev => { const ids = new Set(prev); if (stillSelected) ids.add(product.id); else ids.delete(product.id); return ids; });
   };
-
-  const toggleExpandProduct = (productId) => {
-    setExpandedProducts((prev) => {
-      const next = new Set(prev);
-      next.has(productId) ? next.delete(productId) : next.add(productId);
-      return next;
-    });
-  };
-
+  const toggleExpandProduct = id => setExpandedProducts(prev => {
+    const next = new Set(prev); if (next.has(id)) next.delete(id); else next.add(id); return next;
+  });
   const toggleAll = () => {
-    if (selectedIds.size === filtered.length && filtered.length > 0) {
-      setSelectedIds(new Set());
-    } else {
-      setSelectedIds(new Set(filtered.map((p) => p.id)));
-    }
+    if (selectionBlocked) return;
+    setSelectedIds(allChecked ? new Set() : new Set(filtered.map(p => p.id)));
+    setCheckedVariants(allChecked ? new Set() : new Set(catalog.matchIds));
   };
 
   // ── Modification management ──
@@ -1788,7 +1528,7 @@ export default function BulkEdit() {
 
   // ── Build changes ──
   const changes = useMemo(() => {
-    if (step !== 3) return [];
+    if (modifications.length === 0 || !modifications.every(mod => mod.value)) return [];
     const result = [];
     for (const product of selected) {
       for (const mod of modifications) {
@@ -1819,6 +1559,7 @@ export default function BulkEdit() {
             oldValue: cur,
             newValue: nv,
             modificationType: mod.type,
+            ...(mod.field === "handle" ? { createRedirect: mod.createRedirect !== false } : {}),
           });
         } else {
           // Variant-level field — one change per variant
@@ -1832,27 +1573,20 @@ export default function BulkEdit() {
             const nv = calcValue(cur || (fieldDef.category === "numeric" ? "0" : ""), mod);
             if (nv === null) continue;
 
-            // Compare
-            if (fieldDef.category === "numeric") {
-              if (!(["cost", "weight"].includes(mod.field) && cur === "") && parseFloat(cur || "0") === parseFloat(nv)) continue;
-            } else {
-              if ((cur || "") === nv) continue;
-            }
-
-            result.push({
-              productId: product.id,
-              productTitle: product.title,
-              variantId: variant.id,
-              variantTitle: variant.title,
-              field: mod.field,
-              oldValue: ["cost", "weight"].includes(mod.field) ? cur : cur || (fieldDef.category === "numeric" ? "0" : ""),
-              newValue: nv,
-              modificationType: mod.type,
-              ...weightContext(variant, mod.field),
+            const preserveBlank = ["cost", "weight", "compareAtPrice"].includes(mod.field);
+            const blank = cur == null || cur === "";
+            const sameValue = fieldDef.category === "numeric"
+              ? !(preserveBlank && blank) && parseFloat(cur || "0") === parseFloat(nv)
+              : (cur ?? "") === nv;
+            if (!sameValue) result.push({
+              productId: product.id, productTitle: product.title,
+              variantId: variant.id, variantTitle: variant.title, field: mod.field,
+              oldValue: preserveBlank ? (cur ?? "") : cur ?? (fieldDef.category === "numeric" ? "0" : ""),
+              newValue: nv, modificationType: mod.type, ...weightContext(variant, mod.field),
             });
             // Also show compare-at price change in preview
             if (mod.field === "price" && mod.compareAtOption && mod.compareAtOption !== "none") {
-              const curCompare = variant.compareAtPrice || "0";
+              const curCompare = variant.compareAtPrice ?? "";
               let newCompare;
               if (mod.compareAtOption === "current") {
                 newCompare = cur || "0";
@@ -1868,7 +1602,10 @@ export default function BulkEdit() {
       }
     }
     return result;
-  }, [step, selected, modifications, allFields, excludedVariantIds, weightContext]);
+  }, [selected, modifications, allFields, excludedVariantIds, calcValue, weightContext]);
+
+  const changedProductCount = useMemo(() => new Set(changes.map(change => change.productId)).size, [changes]);
+  const unchangedProductCount = selected.length - changedProductCount;
 
   const titleValidationErrors = useMemo(() => {
     const titleMods = modifications.filter(mod => mod.field === "variantTitle");
@@ -1936,134 +1673,35 @@ export default function BulkEdit() {
     return [...errors];
   }, [selected, modifications, excludedVariantIds, allFields]);
 
-  const canConfigure = selectedIds.size > 0;
-  const canPreview = canConfigure && modifications.length > 0 && modifications.every((m) => m.value) && titleValidationErrors.length === 0 && inventoryValidationErrors.length === 0;
+  const conflictingRows = hasDuplicateChanges(changes);
+  const canConfigure = selected.length > 0 && selected.length <= productsPerEdit && (step !== 1 || !selectionBlocked);
+  const canPreview = canConfigure && !conflictingRows && modifications.length > 0 && modifications.every((m) => m.value) && titleValidationErrors.length === 0 && inventoryValidationErrors.length === 0;
 
   // ── Live preview ──
-  const livePreview = useMemo(() => {
-    if (modifications.length === 0 || !modifications.every(m => m.value)) return [];
-    const examples = [];
-    for (const product of selected.slice(0, 8)) {
-      for (const mod of modifications) {
-        const fieldDef = getFieldDef(mod.field, allFields);
-        if (!fieldDef) continue;
-
-        if (fieldDef.level === "product") {
-          let cur;
-          if (fieldDef.isMetafield) {
-            cur = getMetafieldValue(product, fieldDef.namespace, fieldDef.key);
-          } else if (mod.field === "tags") {
-            cur = (product.tags || []).join(", ");
-          } else {
-            cur = product[mod.field] || "";
-          }
-          const nv = calcValue(cur, mod);
-          if (nv === null || nv === cur) continue;
-          examples.push({ title: product.title, variant: null, field: mod.field, oldValue: cur || "(empty)", newValue: nv });
-        } else {
-          for (const edge of product.variants?.edges || []) {
-            const variant = edge.node;
-            // Skip excluded variants (from variant title filter)
-            if (excludedVariantIds.has(variant.id)) continue;
-            const cur = fieldDef.accessor ? fieldDef.accessor(variant) : "";
-            const nv = calcValue(cur || (fieldDef.category === "numeric" ? "0" : ""), mod);
-            if (nv === null) continue;
-            if (fieldDef.category === "numeric" ? !(["cost", "weight"].includes(mod.field) && cur === "") && parseFloat(cur || "0") === parseFloat(nv) : (cur || "") === nv) continue;
-            examples.push({
-              title: product.title,
-              variant: variant.title !== "Default Title" ? variant.title : null,
-              field: mod.field,
-              oldValue: ["cost", "weight"].includes(mod.field) ? cur : cur || (fieldDef.category === "numeric" ? "0" : "(empty)"),
-              newValue: nv,
-              ...weightContext(variant, mod.field),
-            });
-            // Also show compare-at price change in live preview
-            if (mod.field === "price" && mod.compareAtOption && mod.compareAtOption !== "none" && examples.length < 10) {
-              const curCompare = variant.compareAtPrice || "0";
-              let newCompare;
-              if (mod.compareAtOption === "current") newCompare = cur || "0";
-              else if (mod.compareAtOption === "fixed") newCompare = mod.compareAtValue || "0";
-              if (newCompare && parseFloat(curCompare) !== parseFloat(newCompare)) {
-                examples.push({ title: product.title, variant: variant.title !== "Default Title" ? variant.title : null, field: "compareAtPrice", oldValue: curCompare || "0", newValue: newCompare });
-              }
-            }
-            if (examples.length >= 10) break;
-          }
-        }
-        if (examples.length >= 10) break;
-      }
-      if (examples.length >= 10) break;
-    }
-    return examples;
-  }, [selected, modifications, allFields, excludedVariantIds, weightContext]);
+  const livePreview = useMemo(() => changes.slice(0, 10), [changes]);
 
   // ── Execution ──
   const handleExecute = () => setShowConfirmDialog(true);
 
   const confirmExecute = () => {
+    if (step !== 3 || !lockedSelection?.scope || conflictingRows) {
+      shopify.toast.show("Select products and review changes before applying", { isError: true });
+      return;
+    }
     if (titleValidationErrors.length > 0 || inventoryValidationErrors.length > 0) {
       shopify.toast.show(titleValidationErrors[0] || inventoryValidationErrors[0], { isError: true });
       return;
     }
     setShowConfirmDialog(false);
-    // Build changes fresh
-    const changesToSubmit = [];
-    for (const product of selected) {
-      for (const mod of modifications) {
-        const fieldDef = getFieldDef(mod.field, allFields);
-        if (!fieldDef) continue;
-        if (fieldDef.level === "product") {
-          let cur;
-          if (fieldDef.isMetafield) {
-            cur = getMetafieldValue(product, fieldDef.namespace, fieldDef.key);
-          } else if (mod.field === "tags") {
-            cur = (product.tags || []).join(", ");
-          } else {
-            cur = product[mod.field] || "";
-          }
-          const nv = calcValue(cur, mod);
-          if (nv === null || nv === cur) continue;
-          changesToSubmit.push({ productId: product.id, productTitle: product.title, variantId: null, variantTitle: null, field: mod.field, oldValue: cur, newValue: nv, modificationType: mod.type, ...(mod.field === "handle" ? { createRedirect: mod.createRedirect !== false } : {}) });
-        } else {
-          for (const edge of product.variants?.edges || []) {
-            const variant = edge.node;
-            // Skip excluded variants (from variant title filter)
-            if (excludedVariantIds.has(variant.id)) continue;
-            const cur = fieldDef.accessor ? fieldDef.accessor(variant) : "";
-            const nv = calcValue(cur || (fieldDef.category === "numeric" ? "0" : ""), mod);
-            if (nv === null) continue;
-            if (fieldDef.category === "numeric" ? !(["cost", "weight"].includes(mod.field) && cur === "") && parseFloat(cur || "0") === parseFloat(nv) : (cur || "") === nv) continue;
-            changesToSubmit.push({ productId: product.id, productTitle: product.title, variantId: variant.id, variantTitle: variant.title, field: mod.field, oldValue: ["cost", "weight"].includes(mod.field) ? cur : cur || (fieldDef.category === "numeric" ? "0" : ""), newValue: nv, modificationType: mod.type, ...weightContext(variant, mod.field) });
-            // Also add compare-at price change if option is set on a price modification
-            if (mod.field === "price" && mod.compareAtOption && mod.compareAtOption !== "none") {
-              const curCompare = variant.compareAtPrice || "0";
-              let newCompare;
-              if (mod.compareAtOption === "current") {
-                newCompare = cur || "0"; // Set compare-at to the CURRENT price (before change)
-              } else if (mod.compareAtOption === "fixed") {
-                newCompare = mod.compareAtValue || "0";
-              }
-              if (newCompare && parseFloat(curCompare) !== parseFloat(newCompare)) {
-                changesToSubmit.push({ productId: product.id, productTitle: product.title, variantId: variant.id, variantTitle: variant.title, field: "compareAtPrice", oldValue: curCompare, newValue: newCompare, modificationType: "exact" });
-              }
-            }
-          }
-        }
-      }
-    }
-    if (changesToSubmit.length === 0) { shopify.toast.show("No changes to apply"); return; }
-    setLastChanges(changesToSubmit);
-
-    // Count unique products for progress display
-    const uniqueProducts = new Set(changesToSubmit.map(c => c.productId));
-    const totalProducts = uniqueProducts.size;
+    if (changes.length === 0) { shopify.toast.show("No changes to apply"); return; }
+    setLastChanges(changes);
 
     // Start simulated progress bar — estimates ~0.5s per product
-    setExecutionProgress({ completed: 0, total: totalProducts, currentProduct: "Starting...", errors: [] });
+    setExecutionProgress({ completed: 0, total: changedProductCount, currentProduct: "Starting...", errors: [] });
 
     // Submit via fetcher (works properly in Shopify embedded apps)
     fetcher.submit(
-      { intent: "execute", changes: JSON.stringify(changesToSubmit), editName: editName || "Bulk Edit" },
+      { intent: "execute", changes: JSON.stringify(changes), selection: JSON.stringify(lockedSelection.scope), editName: editName || "Bulk Edit" },
       { method: "POST" }
     );
   };
@@ -2115,7 +1753,8 @@ export default function BulkEdit() {
       setExecutionResult(null);
       setLastChanges(null);
       setNetworkError(null);
-      setStep(1);
+      clearCheckedTargets();
+      navigate("/app/bulk-edit", { replace: true });
     }
     if (fetcher.data?.networkError) {
       setExecutionProgress(null);
@@ -2220,7 +1859,7 @@ export default function BulkEdit() {
             <div key={s.num} style={{ display: "flex", alignItems: "center", gap: "2px" }}>
               <button
                 style={styles.stepIndicator(step === s.num, step > s.num, step >= s.num)}
-                onClick={() => { if (step > s.num) setStep(s.num); }}
+                onClick={() => { if (step > s.num && step < 4 && !isExecuting) setStep(s.num); }}
               >
                 <span style={styles.stepNumber(step === s.num, step > s.num)}>
                   {step > s.num ? "✓" : s.num}
@@ -2265,7 +1904,10 @@ export default function BulkEdit() {
                   <span style={{ fontSize: "12px", fontWeight: 600, color: "#637381", minWidth: "40px" }}>{idx === 0 ? "Where" : "AND"}</span>
                   <select value={rule.field} onChange={(e) => updateFilterRule(rule.id, "field", e.target.value)} style={{ ...styles.select, width: "auto", minWidth: "120px" }}>
                     <optgroup label="Product Fields">
-                      {FILTER_FIELDS.filter(f => !f.isMetafield).map(f => <option key={f.value} value={f.value}>{f.label}</option>)}
+                      {FILTER_FIELDS.filter(f => !f.isMetafield && !isVariantRule({field: f.value})).map(f => <option key={f.value} value={f.value}>{f.label}</option>)}
+                    </optgroup>
+                    <optgroup label="Variant Fields">
+                      {FILTER_FIELDS.filter(f => isVariantRule({field: f.value})).map(f => <option key={f.value} value={f.value}>{f.label}</option>)}
                     </optgroup>
                     <optgroup label="Google Shopping">
                       {FILTER_FIELDS.filter(f => f.isMetafield && f.value.includes("google")).map(f => <option key={f.value} value={f.value}>{f.label}</option>)}
@@ -2341,32 +1983,45 @@ export default function BulkEdit() {
 
             {filterRules.length > 0 && (
               <div style={{ fontSize: "12px", color: "#637381", marginTop: "6px", display: "flex", alignItems: "center", gap: "6px" }}>
-                {isSearching ? (
+                {unfinishedFilters ? (
+                  <span>Finish or remove the incomplete filter before selecting products.</span>
+                ) : isSearching ? (
                   <><span style={{ display: "inline-block", width: "12px", height: "12px", border: "2px solid #2c6ecb", borderTopColor: "transparent", borderRadius: "50%", animation: "spin 0.8s linear infinite" }} /> Searching across all products...</>
                 ) : (
-                  <>{filterRules.length} filter{filterRules.length !== 1 ? "s" : ""} active — showing {filtered.length} {serverFilteredProducts !== null ? "matching" : `of ${products.length}`} products</>
+                  <>{activeRules(filterRules).length ? `${activeRules(filterRules).length} active filter${activeRules(filterRules).length === 1 ? "" : "s"} · ` : ""}{filtered.length} of {products.length} loaded products match · {catalog.matchIds.size} eligible variants</>
                 )}
               </div>
             )}
           </s-box>
 
+          {productSourceError && (
+            <s-box padding="base">
+              <div role="alert" style={{ padding: "12px 14px", backgroundColor: "#fff4e5", border: "1px solid #f5d680", borderRadius: "8px", fontSize: "13px" }}>
+                {productSourceError} Selection is disabled until products are loaded successfully.
+                <button onClick={() => revalidator.revalidate()} disabled={revalidator.state !== "idle"} style={{ ...styles.secondaryBtn, marginLeft: "8px" }}>
+                  {revalidator.state !== "idle" ? "Retrying..." : "Retry product loading"}
+                </button>
+              </div>
+            </s-box>
+          )}
+
           {/* Select all */}
           <s-box padding="base">
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "6px" }}>
               <label style={{ display: "flex", alignItems: "center", gap: "8px", cursor: "pointer" }}>
-                <input type="checkbox" checked={selectedIds.size === filtered.length && filtered.length > 0} onChange={toggleAll} style={{ width: "18px", height: "18px" }} />
+                <input type="checkbox" checked={allChecked} disabled={selectionBlocked || !filtered.length} onChange={toggleAll} style={{ width: "18px", height: "18px" }} />
                 <span style={{ fontWeight: 600, fontSize: "14px" }}>
-                  {selectedIds.size === filtered.length && filtered.length > 0 ? "Deselect All" : "Select All"} ({filtered.length})
+                  {allChecked ? "Deselect All" : "Select All"} ({filtered.length})
                 </span>
               </label>
               <div style={{ display: "flex", gap: "12px", fontSize: "13px", color: "#637381" }}>
-                <span>{selectedIds.size} selected</span>
+                <span>{selected.length} selected</span>
                 <span>{totalVariants} variant{totalVariants !== 1 ? "s" : ""}</span>
               </div>
             </div>
           </s-box>
 
-          {/* Load all products button — hide when server-side filters are active */}
+          {/* Loaded subset is explicit until the complete source is acquired. */}
           {hasMore && serverFilteredProducts === null && (
             <s-box padding="base">
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "10px 14px", backgroundColor: "#f0f5ff", borderRadius: "10px", border: "1px solid #c4d7f2", flexWrap: "wrap", gap: "8px" }}>
@@ -2375,19 +2030,19 @@ export default function BulkEdit() {
                 </span>
                 <button
                   onClick={loadAllProducts}
-                  disabled={isLoadingMore}
-                  style={{ ...styles.primaryBtn(!isLoadingMore), padding: "8px 16px", fontSize: "13px", whiteSpace: "nowrap" }}
+                  disabled={isLoadingMore || isSearching}
+                  style={{ ...styles.primaryBtn(!isLoadingMore && !isSearching), padding: "8px 16px", fontSize: "13px", whiteSpace: "nowrap" }}
                 >
-                  {isLoadingMore ? "Loading..." : `Load All ${totalProductCount} Products`}
+                  {isLoadingMore || isSearching ? "Loading remaining products..." : `Load All ${totalProductCount} Products`}
                 </button>
               </div>
             </s-box>
           )}
 
           {/* Variant filter info banner */}
-          {variantTitleFilter && (
+          {catalog.hasVariantRules && (
             <div style={{ padding: "8px 14px", backgroundColor: "#f0f5ff", border: "1px solid #c4d7f2", borderRadius: "8px", marginBottom: "8px", fontSize: "12px", color: "#1a3a6b" }}>
-              🎯 Variant filter active — only matching variants will be edited. Click a product to expand and see/toggle individual variants.
+              Only variants matching every variant filter can be selected. Use Show variants to check individual matches.
             </div>
           )}
 
@@ -2397,16 +2052,17 @@ export default function BulkEdit() {
               const sel = selectedIds.has(product.id);
               const variants = product.variants?.edges || [];
               const vc = variants.length;
-              const includedVc = variants.filter(e => !excludedVariantIds.has(e.node.id)).length;
+              const eligible = variants.filter(({node}) => catalog.matchIds.has(node.id));
+              const includedVc = eligible.filter(({node}) => checkedVariants.has(node.id)).length;
               const img = product.featuredMedia?.preview?.image?.url;
-              const priceDisplay = vc === 1
-                ? `$${variants[0]?.node.price}`
-                : `$${variants[0]?.node.price} – $${variants[variants.length - 1]?.node.price}`;
+              const prices = eligible.map(({node}) => Number(node.price)).filter(Number.isFinite);
+              const low = Math.min(...prices), high = Math.max(...prices);
+              const priceDisplay = prices.length ? (low === high ? `$${low.toFixed(2)}` : `$${low.toFixed(2)} – $${high.toFixed(2)}`) : "";
               const isExpanded = expandedProducts.has(product.id);
               return (
                 <div key={product.id}>
-                  <div style={styles.productRow(sel)} onClick={() => { toggleProduct(product.id); if (variantTitleFilter && vc > 1) toggleExpandProduct(product.id); }}>
-                    <input type="checkbox" checked={sel} readOnly style={{ width: "18px", height: "18px", cursor: "pointer", flexShrink: 0 }} />
+                  <div style={styles.productRow(sel)} onClick={() => toggleProduct(product)}>
+                    <input type="checkbox" aria-label={`Select ${product.title}`} disabled={selectionBlocked} checked={sel} onClick={e => e.stopPropagation()} onChange={() => toggleProduct(product)} style={{ width: "18px", height: "18px", cursor: "pointer", flexShrink: 0 }} />
                     {img ? (
                       <img src={img} alt="" style={{ width: "36px", height: "36px", borderRadius: "6px", objectFit: "cover", flexShrink: 0, border: "1px solid #e1e3e5" }} />
                     ) : (
@@ -2415,11 +2071,7 @@ export default function BulkEdit() {
                     <div style={{ flex: 1, minWidth: 0, overflow: "hidden" }}>
                       <div style={{ fontWeight: 600, fontSize: "13px", color: "#202223", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{product.title}</div>
                       <div style={{ fontSize: "11px", color: "#637381", display: "flex", gap: "6px", flexWrap: "wrap", marginTop: "2px" }}>
-                        {variantTitleFilter ? (
-                          <span style={{ color: includedVc === vc ? "#637381" : "#2c6ecb" }}>{includedVc}/{vc} variant{vc !== 1 ? "s" : ""} selected</span>
-                        ) : (
-                          <span>{vc} variant{vc !== 1 ? "s" : ""}</span>
-                        )}
+                        <span>{catalog.hasVariantRules ? `${eligible.length}/${vc} variants match` : `${vc} variant${vc !== 1 ? "s" : ""}`}{sel ? ` · ${includedVc} selected` : ""}</span>
                         {product.vendor && <span>· {product.vendor}</span>}
                       </div>
                     </div>
@@ -2429,23 +2081,20 @@ export default function BulkEdit() {
                         {product.status.charAt(0) + product.status.slice(1).toLowerCase()}
                       </span>
                     </div>
-                    {variantTitleFilter && vc > 1 && (
-                      <span style={{ fontSize: "16px", color: "#637381", flexShrink: 0 }}>{isExpanded ? "▾" : "▸"}</span>
-                    )}
+                    {vc > 1 && <button type="button" aria-expanded={isExpanded} aria-label={`${isExpanded ? "Hide" : "Show"} variants for ${product.title}`} style={styles.secondaryBtn} onClick={e => { e.stopPropagation(); toggleExpandProduct(product.id); }}>{isExpanded ? "Hide variants" : "Show variants"}</button>}
                   </div>
-                  {/* Expandable variant list when variant filter is active */}
-                  {variantTitleFilter && isExpanded && sel && (
+                  {isExpanded && (
                     <div style={{ paddingLeft: "54px", paddingRight: "12px", paddingBottom: "8px", backgroundColor: sel ? "#f8fafe" : "#fff" }}>
                       {variants.map((edge) => {
                         const v = edge.node;
-                        const matches = variantMatchesFilter(v.title);
-                        const included = !excludedVariantIds.has(v.id);
+                        const matches = catalog.matchIds.has(v.id);
+                        const included = matches && sel && checkedVariants.has(v.id);
                         return (
-                          <div key={v.id} style={{ display: "flex", alignItems: "center", gap: "8px", padding: "4px 8px", borderRadius: "6px", backgroundColor: included ? "#eef6ff" : "#f9fafb", marginBottom: "3px", opacity: included ? 1 : 0.6 }} onClick={(e) => { e.stopPropagation(); toggleVariant(v.id); }}>
-                            <input type="checkbox" checked={included} readOnly style={{ width: "14px", height: "14px", cursor: "pointer" }} />
+                          <div key={v.id} style={{ display: "flex", alignItems: "center", gap: "8px", padding: "4px 8px", borderRadius: "6px", backgroundColor: included ? "#eef6ff" : "#f9fafb", marginBottom: "3px", opacity: included ? 1 : 0.6 }} onClick={() => toggleVariant(product, v.id)}>
+                            <input type="checkbox" aria-label={`Select variant ${v.title} of ${product.title}`} disabled={!matches || selectionBlocked} checked={included} onClick={e => e.stopPropagation()} onChange={() => toggleVariant(product, v.id)} style={{ width: "14px", height: "14px", cursor: "pointer" }} />
                             <span style={{ fontSize: "12px", fontWeight: included ? 600 : 400, color: included ? "#202223" : "#637381" }}>{v.title}</span>
                             <span style={{ fontSize: "11px", color: "#637381", marginLeft: "auto" }}>${v.price}</span>
-                            {matches && <span style={{ fontSize: "10px", color: "#2c6ecb" }}>match</span>}
+                            {catalog.hasVariantRules && <span style={{ fontSize: "10px", color: "#637381" }}>{matches ? "Matches filters" : "Outside filters"}</span>}
                           </div>
                         );
                       })}
@@ -2457,22 +2106,22 @@ export default function BulkEdit() {
             {filtered.length === 0 && (
               <div style={{ padding: "60px 20px", textAlign: "center" }}>
                 <div style={{ fontSize: "32px", marginBottom: "8px" }}>🔍</div>
-                <div style={{ fontSize: "15px", color: "#637381" }}>No products match your filters</div>
+                <div style={{ fontSize: "15px", color: "#637381" }}>{selectionBlocked ? (unfinishedFilters ? "Finish or remove the incomplete filter" : productSourceError ? "Product results unavailable" : "Checking products against your filters…") : "No products match your filters"}</div>
               </div>
             )}
           </div>
 
           <div style={{ backgroundColor: "#fff", borderTop: "1px solid #e1e3e5", padding: "12px 16px", marginTop: "12px", marginBottom: "100px" }}>
-            {productsPerEdit !== Infinity && selectedIds.size > productsPerEdit && (
+            {productsPerEdit !== Infinity && selected.length > productsPerEdit && (
               <div style={{ padding: "10px 14px", backgroundColor: "#fff4e5", border: "1px solid #f5d680", borderRadius: "8px", marginBottom: "10px", fontSize: "13px", color: "#916a00" }}>
-                ⚠️ Free plan allows up to <strong>{productsPerEdit}</strong> products per edit. You have <strong>{selectedIds.size}</strong> selected. Please deselect some products or <span onClick={() => navigate("/app/billing")} style={{ color: "#2c6ecb", fontWeight: 600, cursor: "pointer", textDecoration: "underline" }}>upgrade your plan</span> for unlimited edits.
+                ⚠️ Free plan allows up to <strong>{productsPerEdit}</strong> products per edit. You have <strong>{selected.length}</strong> selected. Please deselect some products or <span onClick={() => navigate("/app/billing")} style={{ color: "#2c6ecb", fontWeight: 600, cursor: "pointer", textDecoration: "underline" }}>upgrade your plan</span> for unlimited edits.
               </div>
             )}
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "8px" }}>
               <div style={{ fontSize: "13px", color: "#637381" }}>
-                {selectedIds.size > 0 ? `Ready to configure ${selectedIds.size} product${selectedIds.size !== 1 ? "s" : ""}` : "Select at least one product to continue"}
+                {selected.length > 0 ? `Ready to configure ${selected.length} product${selected.length !== 1 ? "s" : ""}` : "Select at least one product to continue"}
               </div>
-              <button style={{ ...styles.primaryBtn(canConfigure && !(productsPerEdit !== Infinity && selectedIds.size > productsPerEdit)), whiteSpace: "nowrap" }} onClick={() => canConfigure && !(productsPerEdit !== Infinity && selectedIds.size > productsPerEdit) && setStep(2)} disabled={!canConfigure || (productsPerEdit !== Infinity && selectedIds.size > productsPerEdit)}>
+              <button style={{ ...styles.primaryBtn(canConfigure), whiteSpace: "nowrap" }} onClick={configure} disabled={!canConfigure}>
                 Continue to Configure →
               </button>
             </div>
@@ -2488,7 +2137,7 @@ export default function BulkEdit() {
               <div style={{ minWidth: 0 }}>
                 <div style={{ fontWeight: 700, fontSize: "16px", color: "#202223" }}>Add Modifications</div>
                 <div style={{ fontSize: "13px", color: "#637381", marginTop: "4px" }}>
-                  Editing {selectedIds.size} product{selectedIds.size !== 1 ? "s" : ""} ({totalVariants} variant{totalVariants !== 1 ? "s" : ""})
+                  Editing {selected.length} product{selected.length !== 1 ? "s" : ""} ({totalVariants} variant{totalVariants !== 1 ? "s" : ""})
                 </div>
               </div>
               <button style={{ ...styles.secondaryBtn, whiteSpace: "nowrap", flexShrink: 0 }} onClick={() => setStep(1)}>← Change Selection</button>
@@ -2744,6 +2393,7 @@ export default function BulkEdit() {
             )}
           </s-box>
 
+          {conflictingRows && <s-box padding="base"><div role="alert" style={{ ...styles.card, borderLeft: "3px solid #d72c0d" }}>Two modifications change the same field on the same item. Remove one before reviewing.</div></s-box>}
           {titleValidationErrors.length > 0 && (
             <s-box padding="base">
               <div role="alert" style={{ ...styles.card, border: "1px solid #d72c0d", color: "#d72c0d" }}>
@@ -2778,8 +2428,8 @@ export default function BulkEdit() {
                   {livePreview.map((item, i) => (
                     <div key={i} style={{ display: "flex", alignItems: "center", padding: "8px 10px", borderBottom: "1px solid #f1f2f3", fontSize: "12px" }}>
                       <div style={{ flex: 2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 }}>
-                        <span style={{ fontWeight: 600 }}>{item.title}</span>
-                        {item.variant && <span style={{ color: "#637381" }}> — {item.variant}</span>}
+                        <span style={{ fontWeight: 600 }}>{item.productTitle}</span>
+                        {item.variantTitle && item.variantTitle !== "Default Title" && <span style={{ color: "#637381" }}> — {item.variantTitle}</span>}
                       </div>
                       <div style={{ flex: 1, textAlign: "center", minWidth: 0 }}>
                         <span style={styles.badge("default")}>{getFieldDef(item.field)?.label || item.field}</span>
@@ -2809,7 +2459,7 @@ export default function BulkEdit() {
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "8px" }}>
               <button style={styles.secondaryBtn} onClick={() => setStep(1)}>← Back</button>
               <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" }}>
-                {!canPreview && modifications.length > 0 && titleValidationErrors.length === 0 && inventoryValidationErrors.length === 0 && (
+                {!canPreview && !conflictingRows && modifications.length > 0 && titleValidationErrors.length === 0 && inventoryValidationErrors.length === 0 && (
                   <span style={{ fontSize: "13px", color: "#d72c0d" }}>Enter a value for all modifications</span>
                 )}
                 <button style={{ ...styles.primaryBtn(canPreview), whiteSpace: "nowrap" }} onClick={() => canPreview && setStep(3)} disabled={!canPreview}>
@@ -2828,16 +2478,16 @@ export default function BulkEdit() {
             <div style={{ fontWeight: 700, fontSize: "16px", color: "#202223" }}>Review & Execute</div>
             <div style={{ fontSize: "13px", color: "#637381", marginTop: "4px" }}>Double-check everything before applying changes. You can undo after execution.</div>
             <div style={{ marginTop: "8px", fontSize: "13px", color: "#637381" }}>
-              {selected.length} product{selected.length !== 1 ? "s" : ""} selected • {totalVariants} variant{totalVariants !== 1 ? "s" : ""} total • {modifications.length} modification{modifications.length !== 1 ? "s" : ""} configured
+              {selected.length} product{selected.length !== 1 ? "s" : ""} selected • {changedProductCount} to update • {unchangedProductCount} unchanged • {totalVariants} variant{totalVariants !== 1 ? "s" : ""} included • {modifications.length} modification{modifications.length !== 1 ? "s" : ""} configured
             </div>
           </s-box>
 
           {/* Active Filters - only show when filters have actual values */}
-          {filterRules.filter(r => r.value && r.value.trim() !== "").length > 0 && (
+          {lockedSelection?.rules?.length > 0 && (
             <s-box padding="base">
               <div style={{ fontWeight: 600, fontSize: "14px", marginBottom: "8px" }}>🔍 Active Filters</div>
               <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
-                {filterRules.map((rule, idx) => {
+                {lockedSelection.rules.map((rule, idx) => {
                   const fieldDef2 = FILTER_FIELDS.find(f => f.value === rule.field);
                   const ops = getOperatorsForField(rule.field);
                   const opDef = ops.find(o => o.value === rule.operator);
@@ -2856,14 +2506,14 @@ export default function BulkEdit() {
           )}
 
           {/* Notice when some selected products have no changes (BUG-029) */}
-          {changes.length > 0 && new Set(changes.map(c => c.productId)).size < selected.length && (
+          {changes.length > 0 && unchangedProductCount > 0 && (
             <s-box padding="base">
               <div style={{ padding: "12px 16px", backgroundColor: "#f0f5ff", border: "1px solid #c4d7f2", borderRadius: "10px" }}>
                 <div style={{ fontWeight: 700, color: "#1a3a6b", marginBottom: "4px", fontSize: "13px" }}>
-                  ℹ️ {selected.length - new Set(changes.map(c => c.productId)).size} product{selected.length - new Set(changes.map(c => c.productId)).size !== 1 ? "s" : ""} excluded — already at target value
+                  {unchangedProductCount} selected product{unchangedProductCount !== 1 ? "s" : ""} unchanged
                 </div>
                 <div style={{ fontSize: "12px", color: "#4a5568", lineHeight: "1.5" }}>
-                  You selected {selected.length} products, but only {new Set(changes.map(c => c.productId)).size} will be updated. The excluded products already have the target value for the configured modification, so no change is needed.
+                  You selected {selected.length} products, but only {changedProductCount} will be updated. The remaining products have no applicable changes for the configured modifications and included variants.
                 </div>
               </div>
             </s-box>
@@ -2893,7 +2543,7 @@ export default function BulkEdit() {
                   <div style={{ fontSize: "12px", color: "#637381", marginTop: "4px" }}>Total Changes</div>
                 </div>
                 <div style={styles.summaryCard("#2c6ecb")}>
-                  <div style={{ fontSize: "28px", fontWeight: 700 }}>{new Set(changes.map(c => c.productId)).size}</div>
+                  <div style={{ fontSize: "28px", fontWeight: 700 }}>{changedProductCount}</div>
                   <div style={{ fontSize: "12px", color: "#637381", marginTop: "4px" }}>Products Affected</div>
                 </div>
                 <div style={styles.summaryCard("#2c6ecb")}>
@@ -3002,7 +2652,7 @@ export default function BulkEdit() {
               <div style={{ padding: "14px 16px", backgroundColor: "#fef8e8", border: "1px solid #f5d680", borderRadius: "10px" }}>
                 <div style={{ fontWeight: 700, color: "#916a00", marginBottom: "4px" }}>Before you execute</div>
                 <div style={{ fontSize: "13px", color: "#4a3800" }}>
-                  This will update <strong>{changes.length}</strong> field{changes.length !== 1 ? "s" : ""} across <strong>{new Set(changes.map(c => c.productId)).size}</strong> product{new Set(changes.map(c => c.productId)).size !== 1 ? "s" : ""}. Changes take effect immediately. You can undo from the results page.
+                  This will update <strong>{changes.length}</strong> field{changes.length !== 1 ? "s" : ""} across <strong>{changedProductCount}</strong> product{changedProductCount !== 1 ? "s" : ""}. Changes take effect immediately. You can undo from the results page.
                 </div>
               </div>
             </s-box>
@@ -3028,7 +2678,7 @@ export default function BulkEdit() {
               <div style={{ backgroundColor: "white", borderRadius: "16px", padding: "24px", maxWidth: "420px", width: "90%", boxShadow: "0 20px 60px rgba(0,0,0,0.3)" }}>
                 <div style={{ fontSize: "18px", fontWeight: 700, marginBottom: "8px" }}>Confirm Bulk Update</div>
                 <div style={{ fontSize: "14px", color: "#637381", marginBottom: "20px" }}>
-                  You are about to update <strong>{changes.length}</strong> field{changes.length !== 1 ? "s" : ""} across <strong>{selected.length}</strong> product{selected.length !== 1 ? "s" : ""}. This takes effect immediately.
+                  You are about to update <strong>{changes.length}</strong> field{changes.length !== 1 ? "s" : ""} across <strong>{changedProductCount}</strong> product{changedProductCount !== 1 ? "s" : ""}. This takes effect immediately.
                 </div>
                 <div style={{ display: "flex", gap: "8px", justifyContent: "flex-end" }}>
                   <button style={styles.secondaryBtn} onClick={() => setShowConfirmDialog(false)}>Cancel</button>
@@ -3119,7 +2769,7 @@ export default function BulkEdit() {
 
           <s-box padding="base">
             <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", justifyContent: "center" }}>
-              {lastChanges && !networkError && !executionResult.networkError && (
+              {lastChanges?.length > 0 && !networkError && !executionResult.networkError && (
                 <button style={styles.dangerBtn(true)} onClick={handleRevert} disabled={isExecuting}>
                   {isExecuting ? "Reverting..." : "↩ Undo All Changes"}
                 </button>
@@ -3194,5 +2844,7 @@ export function ErrorBoundary() {
 }
 
 export const headers = (headersArgs) => {
-  return boundary.headers(headersArgs);
+  const headers = new Headers(boundary.headers(headersArgs));
+  headers.set("Cache-Control", "no-store, private, max-age=0");
+  return headers;
 };

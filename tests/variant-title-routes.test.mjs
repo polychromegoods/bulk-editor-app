@@ -30,6 +30,7 @@ vi.mock("react-router", async (importOriginal) => ({
   useLoaderData: () => mocks.loader,
   useFetcher: () => ({ state: "idle", data: null, submit: vi.fn(), load: vi.fn() }),
   useNavigate: () => vi.fn(),
+  useRevalidator: () => ({state: "idle", revalidate: vi.fn()}),
   useLocation: () => ({ key: "test" }),
 }));
 vi.mock("react", async (importOriginal) => {
@@ -41,7 +42,11 @@ vi.mock("react", async (importOriginal) => {
       const index = mocks.hookIndex++;
       if (index === 4) initial = mocks.step;
       if (index === 6) initial = new Set(["p1"]);
-      if (index === 7) initial = mocks.excluded;
+      if (index === 7) initial = new Set(["v15"]);
+      if (initial?.name === "initialLockedSelection") initial = {
+        selected: mocks.loader.products, excluded: mocks.excluded, count: 1, rules: [],
+        scope: { version: 1, products: [{ id: "p1", variantIds: ["v15"] }] },
+      };
       if (index === 14) initial = mocks.mods || [mocks.mod];
       return actual.useState(initial);
     },
@@ -66,7 +71,7 @@ const response = (value) => ({ json: async () => value });
 
 function request(intent, payload) {
   return { request: new Request("https://app.example/app/bulk-edit", {
-    method: "POST", body: new URLSearchParams({ intent, ...payload }),
+    method: "POST", body: new URLSearchParams({ intent, ...(intent === "execute" ? { selection: JSON.stringify({version: 1, products: [{id: "p1", variantIds: ["v15"]}]}) } : {}), ...payload }),
   }) };
 }
 
@@ -135,6 +140,19 @@ describe("actual Bulk Edit UI", () => {
 });
 
 describe("actual Bulk Edit action", () => {
+  it.each([
+    ["old tab without reviewed IDs", {selection: ""}],
+    ["malformed manifest", {selection: "{"}],
+    ["variant outside the selection", {changes: JSON.stringify([{...change, variantId: "v11"}])}],
+    ["product outside the selection", {changes: JSON.stringify([{...change, productId: "p2"}])}],
+  ])("rejects %s before any Shopify write or history record", async (_, override) => {
+    const result = await bulkAction(request("execute", {changes: JSON.stringify([change]), ...override}));
+    expect(result).toMatchObject({success: false, successCount: 0, errorCount: 1});
+    expect(result.errors[0].errors[0]).toContain("Nothing was applied");
+    expect(mocks.admin.graphql).not.toHaveBeenCalled();
+    expect(mocks.prisma.bulkEdit.create).not.toHaveBeenCalled();
+  });
+
   it("writes only the requested variant via optionValues, verifies the saved title and stores exact undo data", async () => {
     const result = await bulkAction(request("execute", { changes: JSON.stringify([change]), editName: "Title edit" }));
     expect(result).toMatchObject({ successCount: 1, errorCount: 0 });

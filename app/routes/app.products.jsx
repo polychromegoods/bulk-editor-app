@@ -3,6 +3,7 @@ import { useLoaderData, useFetcher, useNavigate } from "react-router";
 import { useAppBridge } from "@shopify/app-bridge-react";
 import { boundary } from "@shopify/shopify-app-react-router/server";
 import { authenticate } from "../shopify.server";
+import { productsBulkEditTarget } from "../lib/bulk-edit-acquisition";
 
 export const loader = async ({ request }) => {
   const { admin } = await authenticate.admin(request);
@@ -235,7 +236,7 @@ export default function Products() {
 
   return (
     <s-page heading="Products">
-      <s-button slot="primary-action" onClick={() => navigate("/app/bulk-edit")}>
+      <s-button slot="primary-action" onClick={() => navigate(productsBulkEditTarget(initialSearch))}>
         Bulk Edit
       </s-button>
 
