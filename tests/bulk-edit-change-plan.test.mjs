@@ -63,6 +63,7 @@ function plan(overrides = {}) {
     fetcher: { submit: vi.fn() },
     setShowConfirmDialog: vi.fn(),
     setLastChanges: vi.fn(),
+    setNetworkError: vi.fn(),
     setExecutionProgress: vi.fn(),
     ...overrides,
   };
@@ -175,7 +176,8 @@ describe("Bulk Edit canonical change plan", () => {
     expect(result.fetcher.submit).toHaveBeenCalledExactlyOnceWith({
       intent: "execute", changes: JSON.stringify(result.changes), selection: JSON.stringify(result.lockedSelection.scope), editName: "Regression edit",
     }, { method: "POST" });
-    expect(result.setLastChanges).toHaveBeenCalledWith(result.changes);
+    expect(result.setLastChanges).toHaveBeenCalledWith(null); // only confirmed server results can offer Undo
+    expect(result.setNetworkError).toHaveBeenCalledWith(null);
     expect(result.setExecutionProgress).toHaveBeenCalledWith(expect.objectContaining({ total: 1 }));
     expect(result.changes[0].oldValue).toBe("20.00");
   });

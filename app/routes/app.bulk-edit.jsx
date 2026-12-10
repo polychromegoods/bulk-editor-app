@@ -16,7 +16,10 @@ import { INVENTORY_EDIT_FIELDS, VARIANT_INVENTORY_FIELDS, WEIGHT_UNIT_LABELS } f
 import { prepareVariantInventoryChanges, mergeVariantInventoryInput, verifyVariantInventoryChanges } from "../lib/variant-inventory.server";
 import { buildShopifyCandidateQuery, hasActiveProductFilters, productFilterKey, isCurrentProductResponse, productCompletenessError, mergeProductPages, withoutCloneParameter, initialProductFilterRules } from "../lib/bulk-edit-acquisition";
 import { getBulkCatalogPage } from "../lib/bulk-catalog-query.server";
-import { preflightVariantPriceChanges } from "../lib/variant-price.server";
+import { preflightVariantPriceChanges, verifyVariantPriceChanges } from "../lib/variant-price.server";
+
+// Bulk editing only needs these plan fields; avoid reading unrelated promotion data.
+const bulkPlanFields = { plan: true, monthlyEdits: true, monthlyEditReset: true };
 
 export const loader = async ({ request }) => {
   const { admin, session } = await authenticate.admin(request);
@@ -97,14 +100,11 @@ export const loader = async ({ request }) => {
     console.warn("[BulkEdit] Failed to fetch metafield definitions:", mfErr.message);
   }
 
-  const recentEdits = await prisma.bulkEdit.findMany({
-    where: { shop: session.shop },
-    orderBy: { createdAt: "desc" },
-    take: 5,
-  });
+  // A saved receipt may contain thousands of reviewed changes. Read its plan
+  // only for an explicitly requested, finalized clone, never for a normal visit.
   const cloneId = url.searchParams.get("clone");
   const cloneEdit = cloneId
-    ? await prisma.bulkEdit.findFirst({ where: { id: cloneId, shop: session.shop } })
+    ? await prisma.bulkEdit.findFirst({ where: { id: cloneId, shop: session.shop, status: { in: ["completed", "partial"] } }, select: { id: true, name: true, changes: true } })
     : null;
 
   // Get total product count
@@ -114,9 +114,9 @@ export const loader = async ({ request }) => {
   const countData = await countResponse.json();
   const totalProductCount = countData.data?.productsCount?.count || products.length;
 
-  let shopPlan = await prisma.shopPlan.findUnique({ where: { shop: session.shop } });
+  let shopPlan = await prisma.shopPlan.findUnique({ where: { shop: session.shop }, select: bulkPlanFields });
   if (!shopPlan) {
-    shopPlan = await prisma.shopPlan.create({ data: { shop: session.shop } });
+    shopPlan = await prisma.shopPlan.create({ data: { shop: session.shop }, select: bulkPlanFields });
   }
 
   const now = new Date();
@@ -124,7 +124,7 @@ export const loader = async ({ request }) => {
   if (now.getMonth() !== resetDate.getMonth() || now.getFullYear() !== resetDate.getFullYear()) {
     shopPlan = await prisma.shopPlan.update({
       where: { shop: session.shop },
-      data: { monthlyEdits: 0, monthlyEditReset: now },
+      data: { monthlyEdits: 0, monthlyEditReset: now }, select: bulkPlanFields,
     });
   }
 
@@ -136,7 +136,7 @@ export const loader = async ({ request }) => {
 
   return {
     products, vendors, productTypes, allTags, collections,
-    shop: session.shop, recentEdits, metafieldDefinitions,
+    shop: session.shop, metafieldDefinitions,
     currentPlan: plan, monthlyEdits, productsPerEdit,
     hasNextPage, endCursor, totalProductCount,
     sourceId, requestId, pageSize, cloneEdit,
@@ -168,10 +168,16 @@ export const action = async ({ request }) => {
   try {
     ({ admin, session } = await authenticate.admin(request));
   } catch (authErr) {
-    console.error("[BulkEdit] Authentication failed:", authErr.message);
-    return { success: false, networkError: true, message: "Authentication failed. Please reload the page and try again." };
+    if (authErr instanceof Response) throw authErr;
+    console.error("[BulkEdit] Authentication failed", { phase: "authenticate", errorType: authErr?.name || "Error" });
+    return { success: false, status: "not_started", runId: null, successCount: 0, errorCount: 1, undoChanges: [], networkError: true, message: "Nothing was applied. Authentication failed. Please reload the page and try again." };
   }
-  const formData = await request.formData();
+  let formData;
+  try {
+    formData = await request.formData();
+  } catch {
+    return { success: false, status: "not_started", runId: null, successCount: 0, errorCount: 1, undoChanges: [], errors: [{ product: "Invalid request", errors: ["Nothing was applied. The edit request could not be read. Reload and review the edit again."] }] };
+  }
   const intent = formData.get("intent");
 
   if (intent === "execute") {
@@ -183,9 +189,15 @@ export const action = async ({ request }) => {
     if (!validateReviewedScope(scope, changes)) {
       return { success: false, successCount: 0, errorCount: 1, totalProducts: 0, undoChanges: [], errors: [{ product: "Selection expired", errors: ["Nothing was applied. Reload Bulk Editor, reselect your products and variants, and review the new edit."] }] };
     }
-    let shopPlan = await prisma.shopPlan.findUnique({ where: { shop: session.shop } });
-    if (!shopPlan) {
-      shopPlan = await prisma.shopPlan.create({ data: { shop: session.shop } });
+    let shopPlan;
+    try {
+      shopPlan = await prisma.shopPlan.findUnique({ where: { shop: session.shop }, select: bulkPlanFields });
+      if (!shopPlan) shopPlan = await prisma.shopPlan.create({ data: { shop: session.shop }, select: bulkPlanFields });
+    } catch (error) {
+      console.error("[BulkEdit] Run declined", { phase: "plan_validation", errorType: error?.name || "Error" });
+      return { success: false, status: "not_started", runId: null, successCount: 0, errorCount: 0,
+        skippedCount: changes.length, undoChanges: [], totalProducts: 0,
+        errors: [{ product: "Plan validation", errors: ["Nothing was applied. Your plan could not be checked. Reload and try again."] }] };
     }
     // New tier limits: free = 15 products per edit, paid = unlimited
     const PRODUCTS_PER_EDIT = { free: 15, unlimited: Infinity, pro: Infinity, premium: Infinity };
@@ -206,6 +218,9 @@ export const action = async ({ request }) => {
     let errorCount = 0;
     const errors = [];
     const historyRecords = [];
+    let historyWarning = null;
+    let persistedStatus = "processing";
+    let stopped = false;
 
     // Group changes by product
     const changesByProduct = {};
@@ -216,7 +231,63 @@ export const action = async ({ request }) => {
       changesByProduct[change.productId].push(change);
     }
 
+    // Fail closed: a durable receipt must exist before the first Shopify call.
+    // Keep the complete plan, not a preview, for interrupted-run investigation.
+    let run;
+    try {
+      run = await prisma.bulkEdit.create({ data: {
+        shop: session.shop, name: editName, status: "processing",
+        productCount: uniqueProducts.size, changes: JSON.stringify(changes),
+      } });
+      if (!run?.id) throw new Error("History receipt ID is missing");
+    } catch (error) {
+      console.error("[BulkEdit] Run declined", { phase: "receipt_create", runId: null,
+        productCount: uniqueProducts.size, changeCount: changes.length, errorType: error?.name || "Error" });
+      return { success: false, status: "history_error", persistedStatus: null, runId: null,
+        successCount: 0, errorCount: 0, unknownCount: 0, skippedCount: changes.length,
+        totalProducts: uniqueProducts.size, undoChanges: [], partialWarning: true,
+        historyWarning: "Nothing was applied. The history receipt could not be created. Reload and try again.",
+        errors: [{ product: "History", errors: ["Nothing was applied because history is unavailable."] }] };
+    }
+
+    console.info("[BulkEdit] Run started", { runId: run.id, phase: "execute", productCount: uniqueProducts.size, changeCount: changes.length });
+
+    // A payload-less / unreadable response is not proof that a mutation failed.
+    const mutationErrors = (result, key, expectedChanges) => {
+      const payload = result?.data?.[key];
+      const rejectedBeforeExecution = result?.errors?.length && !payload && result.errors.every(error =>
+        ["ACCESS_DENIED", "GRAPHQL_VALIDATION_FAILED", "THROTTLED"].includes(error.extensions?.code)
+        || /^(Access denied|Not authorized|Syntax Error|Variable .+ (?:invalid|not provided)|Field .+ doesn't exist)/i.test(error.message || ""));
+      if (rejectedBeforeExecution) return result.errors;
+      if (result?.errors?.length || !payload || !Array.isArray(payload.userErrors)) {
+        throw new Error("Shopify did not return a complete mutation result. Check the product before retrying.");
+      }
+      if (!payload.userErrors.length) {
+        const hasSavedResult = key === "productUpdate" ? payload.product?.id === expectedChanges[0]?.productId
+          : key === "metafieldsSet" ? Array.isArray(payload.metafields) && payload.metafields.length === expectedChanges.length
+          : key === "productVariantsBulkUpdate" ? Array.isArray(payload.productVariants)
+            && expectedChanges.every(change => payload.productVariants.some(variant => variant?.id === change.variantId))
+          : Boolean(payload.inventoryAdjustmentGroup);
+        if (!hasSavedResult) throw new Error("Shopify returned no complete saved result. Check the product before retrying.");
+      }
+      return payload.userErrors;
+    };
+    const recordFor = (change, source, message, titlePlans = new Map(), inventoryPlans = new Map()) => {
+      const titlePlan = change.field === "variantTitle" ? titlePlans.get(change.variantId) : null;
+      const inventoryPlan = INVENTORY_EDIT_FIELDS.includes(change.field) ? inventoryPlans.get(change.variantId) : null;
+      return {
+        shop: session.shop, productId: change.productId, variantId: change.variantId || change.productId,
+        productTitle: change.productTitle || change.productId, variantTitle: change.variantTitle || null,
+        oldPrice: String(titlePlan ? titlePlan.before : inventoryPlan ? inventoryPlan.before[change.field] : change.oldValue ?? ""),
+        newPrice: String(message ?? (titlePlan ? titlePlan.after : inventoryPlan ? inventoryPlan.after[change.field] : change.newValue ?? "")),
+        changeType: change.field, changeSource: source,
+      };
+    };
+
     for (const [productId, productChanges] of Object.entries(changesByProduct)) {
+      const productHistoryStart = historyRecords.length;
+      let inFlightChanges = [];
+      let titlePlans = new Map(), inventoryPlans = new Map();
       try {
         // Separate product-level, variant-level, and metafield changes
         const metafieldChanges = productChanges.filter(c => c.field.startsWith("metafield::"));
@@ -226,9 +297,9 @@ export const action = async ({ request }) => {
         await preflightVariantPriceChanges(admin, productId, variantLevelChanges);
         // Validate title edits against fresh options and ALL siblings before any
         // write for this product. Never rename unselected variants or option names.
-        const titlePlans = await prepareVariantTitleChanges(admin, productId,
+        titlePlans = await prepareVariantTitleChanges(admin, productId,
           variantLevelChanges.filter(change => change.field === "variantTitle"));
-        const inventoryPlans = await prepareVariantInventoryChanges(admin, productId,
+        inventoryPlans = await prepareVariantInventoryChanges(admin, productId,
           variantLevelChanges.filter(change => INVENTORY_EDIT_FIELDS.includes(change.field)));
 
         // Apply metafield changes via metafieldsSet
@@ -254,11 +325,12 @@ export const action = async ({ request }) => {
               }
             }`;
 
+          inFlightChanges = metafieldChanges;
           const mfResult = await admin.graphql(metafieldMutation, {
             variables: { metafields },
           });
           const mfResultData = await mfResult.json();
-          const mfUserErrors = mfResultData.data?.metafieldsSet?.userErrors || [];
+          const mfUserErrors = mutationErrors(mfResultData, "metafieldsSet", metafieldChanges);
           if (mfUserErrors.length > 0) {
             errorCount += metafieldChanges.length;
             errors.push({ product: productChanges[0]?.productTitle, errors: mfUserErrors.map(e => e.message) });
@@ -291,6 +363,7 @@ export const action = async ({ request }) => {
               });
             }
           }
+          inFlightChanges = [];
         }
 
         // Apply product-level changes
@@ -314,11 +387,12 @@ export const action = async ({ request }) => {
               }
             }`;
 
+          inFlightChanges = productLevelChanges;
           const result = await admin.graphql(productMutation, {
             variables: { input: { id: productId, ...productInput } },
           });
           const resultData = await result.json();
-          const userErrors = resultData.data?.productUpdate?.userErrors || [];
+          const userErrors = mutationErrors(resultData, "productUpdate", productLevelChanges);
           if (userErrors.length > 0) {
             errorCount += productLevelChanges.length;
             errors.push({ product: productChanges[0]?.productTitle, errors: userErrors.map(e => e.message) });
@@ -351,6 +425,7 @@ export const action = async ({ request }) => {
                 changeSource: "bulk_edit",
               });
             }
+            inFlightChanges = [];
 
             // Create URL redirects for handle changes if requested
             const handleChanges = productLevelChanges.filter(c => c.field === "handle" && c.createRedirect !== false && c.oldValue && c.newValue && c.oldValue !== c.newValue);
@@ -373,10 +448,11 @@ export const action = async ({ request }) => {
                 });
               } catch (redirectErr) {
                 // Non-fatal: redirect creation failure shouldn't block the edit
-                console.error("URL redirect creation failed:", redirectErr.message);
+                console.warn("[BulkEdit] URL redirect creation failed", { runId: run.id, phase: "redirect", errorType: redirectErr?.name || "Error" });
               }
             }
           }
+          inFlightChanges = [];
         }
 
         // Apply variant-level changes
@@ -409,18 +485,22 @@ export const action = async ({ request }) => {
               }
             }`;
 
+          inFlightChanges = variantLevelChanges;
           const result = await admin.graphql(mutation, {
             variables: { productId, variants },
           });
           const resultData = await result.json();
-          const userErrors = variantUpdateErrors(resultData);
+          const userErrors = mutationErrors(resultData, "productVariantsBulkUpdate", variantLevelChanges);
           let verificationError = null;
-          if (userErrors.length === 0 && (titlePlans.size > 0 || inventoryPlans.size > 0)) {
+          if (userErrors.length === 0 && (titlePlans.size > 0 || inventoryPlans.size > 0
+              || variantLevelChanges.some(change => change.field === "price" && change.modificationType === "by_size"))) {
             try {
               await verifyVariantTitleChanges(admin, titlePlans);
               await verifyVariantInventoryChanges(admin, inventoryPlans);
+              await verifyVariantPriceChanges(admin, productId, variantLevelChanges);
             } catch (error) {
               verificationError = error;
+              console.warn("[BulkEdit] Run needs verification", { runId: run.id, phase: "shopify_verification", changeCount: variantLevelChanges.length, errorType: error?.name || "Error" });
             }
           }
           if (userErrors.length > 0) {
@@ -465,6 +545,7 @@ export const action = async ({ request }) => {
               });
             }
           }
+          inFlightChanges = [];
         }
 
         // Apply inventory quantity changes via inventorySetQuantities
@@ -478,6 +559,7 @@ export const action = async ({ request }) => {
           if (!locationId) {
             errorCount += inventoryQuantityChanges.length;
             errors.push({ product: productChanges[0]?.productTitle, errors: ["Could not find store location for inventory update"] });
+            historyRecords.push(...inventoryQuantityChanges.map(change => recordFor(change, "bulk_edit_failed", "No store location; inventory update was not attempted.")));
           } else {
             for (const change of inventoryQuantityChanges) {
               try {
@@ -492,6 +574,7 @@ export const action = async ({ request }) => {
                 if (!inventoryItemId) {
                   errorCount++;
                   errors.push({ product: change.productTitle, errors: ["Could not find inventory item for variant"] });
+                  historyRecords.push(recordFor(change, "bulk_edit_failed", "No inventory item; inventory update was not attempted."));
                   continue;
                 }
 
@@ -503,6 +586,7 @@ export const action = async ({ request }) => {
                     }
                   }`;
 
+                inFlightChanges = [change];
                 const setResult = await admin.graphql(setQtyMutation, {
                   variables: {
                     input: {
@@ -518,7 +602,7 @@ export const action = async ({ request }) => {
                   },
                 });
                 const setResultData = await setResult.json();
-                const setErrors = setResultData.data?.inventorySetQuantities?.userErrors || [];
+                const setErrors = mutationErrors(setResultData, "inventorySetQuantities", [change]);
 
                 if (setErrors.length > 0) {
                   errorCount++;
@@ -548,63 +632,82 @@ export const action = async ({ request }) => {
                     changeSource: "bulk_edit",
                   });
                 }
+                inFlightChanges = [];
               } catch (invErr) {
                 errorCount++;
+                console.warn("[BulkEdit] Product request failed", { runId: run.id, phase: inFlightChanges.length ? "shopify_inventory_outcome_unknown" : "inventory_preflight", changeCount: 1, errorType: invErr?.name || "Error" });
                 errors.push({ product: change.productTitle, errors: [invErr.message || "Inventory update failed"] });
+                const unknown = inFlightChanges.includes(change);
+                historyRecords.push(recordFor(change, unknown ? "bulk_edit_unknown" : "bulk_edit_failed",
+                  unknown ? undefined : invErr.message || "Inventory update was not attempted."));
+                inFlightChanges = [];
               }
             }
           }
         }
       } catch (err) {
-        errorCount += productChanges.length;
-        errors.push({ product: productChanges[0]?.productTitle, errors: [err.message || "Unknown error"] });
-        // Record failed changes in history for network/exception errors
+        console.warn("[BulkEdit] Product request failed", { runId: run.id, phase: inFlightChanges.length ? "shopify_outcome_unknown" : "product_preflight", changeCount: productChanges.length, unknownCount: inFlightChanges.length, errorType: err?.name || "Error" });
+        errors.push({ product: productChanges[0]?.productTitle, errors: [inFlightChanges.length
+          ? `Shopify's mutation outcome is unknown: ${err.message || "No response received"}. Check the product before retrying; this request may already have applied.`
+          : err.message || "Unknown error"] });
+        // Do not relabel earlier successful groups when a later request fails.
+        // Only a dispatched request with no definitive response is unknown.
+        const recorded = new Set(historyRecords.slice(productHistoryStart)
+          .map(record => JSON.stringify([record.variantId, record.changeType])));
         for (const change of productChanges) {
-          historyRecords.push({
-            shop: session.shop,
-            productId: change.productId,
-            variantId: change.variantId || change.productId,
-            productTitle: change.productTitle,
-            variantTitle: change.variantTitle || null,
-            oldPrice: change.oldValue,
-            newPrice: err.message || "Unknown error",
-            changeType: change.field,
-            changeSource: "bulk_edit_failed",
-          });
+          if (recorded.has(JSON.stringify([change.variantId || change.productId, change.field]))) continue;
+          const unknown = inFlightChanges.includes(change);
+          historyRecords.push(recordFor(change, unknown ? "bulk_edit_unknown" : "bulk_edit_failed",
+            unknown ? undefined : err.message || "Not attempted", titlePlans, inventoryPlans));
         }
+      }
+
+      const productRecords = historyRecords.slice(productHistoryStart).map(record => ({
+        ...record, oldPrice: String(record.oldPrice ?? ""), newPrice: String(record.newPrice ?? ""),
+        productTitle: record.productTitle || record.productId,
+        bulkEditId: run.id, bulkEditName: editName,
+      }));
+      try {
+        // A receipt heartbeat and this product's actual outcomes/undo rows must
+        // commit together before any request for the next product is started.
+        await prisma.$transaction(async tx => {
+          if (productRecords.length) await tx.priceHistory.createMany({ data: productRecords });
+          await tx.bulkEdit.update({ where: { id: run.id }, data: { status: "processing", updatedAt: new Date() } });
+        });
+      } catch (error) {
+        console.error("[BulkEdit] History checkpoint failed", { runId: run.id, phase: "product_checkpoint", recordedCount: historyRecords.length, errorType: error?.name || "Error" });
+        historyWarning = "The edit stopped because a product's results could not be saved to history. Some changes may already be applied. Check Shopify before retrying; keep the undo data from these results.";
+        errors.push({ product: "History", errors: [historyWarning] });
+        stopped = true;
+        break;
       }
     }
 
-    // Save results to database — wrapped in try/catch so partial Shopify API
-    // successes are still recorded even if the DB write or network drops
+    // Counts are row outcomes, not attempts. Unknown/unverified remain errors for
+    // legacy result consumers, but are also exposed separately from rejections.
+    successCount = historyRecords.filter(record => record.changeSource === "bulk_edit").length;
+    const unknownCount = historyRecords.filter(record => ["bulk_edit_unknown", "bulk_edit_unverified"].includes(record.changeSource)).length;
+    errorCount = historyRecords.length - successCount;
+    const skippedCount = changes.length - historyRecords.length;
+    let status = stopped ? "history_error" : unknownCount ? "needs_verification"
+      : errorCount === 0 ? "completed" : successCount > 0 ? "partial" : "failed";
     try {
-      const bulkEditRecord = await prisma.bulkEdit.create({
-        data: {
-          shop: session.shop,
-          name: editName,
-          status: errorCount === 0 ? "completed" : "partial",
-          productCount: Object.keys(changesByProduct).length,
-          changes: JSON.stringify(changes.slice(0, 50)),
-        },
+      await prisma.$transaction(async tx => {
+        await tx.bulkEdit.update({ where: { id: run.id }, data: { status } });
+        await tx.shopPlan.update({ where: { shop: session.shop }, data: { monthlyEdits: { increment: 1 } }, select: { id: true } });
       });
-
-      const enrichedHistoryRecords = historyRecords.map(record => ({
-        ...record,
-        bulkEditId: bulkEditRecord.id,
-        bulkEditName: editName,
-      }));
-
-      if (enrichedHistoryRecords.length > 0) {
-        await prisma.priceHistory.createMany({ data: enrichedHistoryRecords });
-      }
-
-      await prisma.shopPlan.update({
-        where: { shop: session.shop },
-        data: { monthlyEdits: { increment: 1 } },
-      });
-    } catch (dbErr) {
-      console.error("[BulkEdit] Database save error (changes may have been applied to Shopify):", dbErr.message);
-      errors.push({ product: "Database", errors: ["Some changes were applied to Shopify but could not be saved to history. Check your products to verify."] });
+      persistedStatus = status;
+    } catch (error) {
+      console.error("[BulkEdit] History finalization failed", { runId: run.id, phase: "run_finalize", successCount, errorCount, unknownCount, skippedCount, errorType: error?.name || "Error" });
+      status = "history_error";
+      historyWarning ||= "Shopify results were received, but the run's final history status could not be saved. Check this run and your products before retrying.";
+      errors.push({ product: "History", errors: [historyWarning] });
+      // Never leave a known DB failure marked completed. If this also fails,
+      // report the last acknowledged status (processing), not false completion.
+      try {
+        await prisma.bulkEdit.update({ where: { id: run.id }, data: { status: "history_error" } });
+        persistedStatus = "history_error";
+      } catch { /* The original durable processing receipt remains discoverable. */ }
     }
 
     const undoChanges = historyRecords.filter(record => ["bulk_edit", "bulk_edit_unverified"].includes(record.changeSource)).map(record => ({
@@ -612,7 +715,11 @@ export const action = async ({ request }) => {
       variantId: record.variantId, variantTitle: record.variantTitle,
       field: record.changeType, oldValue: record.oldPrice, newValue: record.newPrice,
     }));
-    return { success: true, successCount, errorCount, errors, undoChanges, totalProducts: Object.keys(changesByProduct).length, partialWarning: errorCount > 0 };
+    console.info("[BulkEdit] Run ended", { runId: run.id, phase: "execute", status, persistedStatus,
+      productCount: uniqueProducts.size, changeCount: changes.length, successCount, errorCount, unknownCount, skippedCount });
+    return { success: status === "completed", runId: run.id, status, persistedStatus, historyWarning,
+      successCount, errorCount, unknownCount, skippedCount, errors, undoChanges,
+      totalProducts: uniqueProducts.size, partialWarning: status !== "completed" };
   }
 
   if (intent === "search_products") {
@@ -1085,7 +1192,7 @@ function BulkEditWizard() {
   const location = useLocation();
   const revalidator = useRevalidator();
 
-  const { vendors, productTypes, allTags, collections, shop, recentEdits, currentPlan, monthlyEdits, productsPerEdit, totalProductCount, metafieldDefinitions } = loaderData;
+  const { vendors, productTypes, allTags, collections, shop, currentPlan, monthlyEdits, productsPerEdit, totalProductCount, metafieldDefinitions } = loaderData;
 
   // Build complete field list including metafields
   const allFields = useMemo(() => {
@@ -1279,7 +1386,7 @@ function BulkEditWizard() {
       navigate({ pathname: location.pathname, search: withoutCloneParameter(location.search) }, {
         replace: true, state: { bulkEditWizardKey: location.state?.bulkEditWizardKey || location.key },
       });
-      const editToClone = cloneId && (loaderData.cloneEdit || recentEdits?.find(e => e.id === cloneId));
+      const editToClone = cloneId && loaderData.cloneEdit;
       if (editToClone && editToClone.changes) {
         try {
           const changes = JSON.parse(editToClone.changes);
@@ -1722,10 +1829,9 @@ function BulkEditWizard() {
     }
     setShowConfirmDialog(false);
     if (changes.length === 0) { shopify.toast.show("No changes to apply"); return; }
-    setLastChanges(changes);
-
-    // Start simulated progress bar — estimates ~0.5s per product
-    setExecutionProgress({ completed: 0, total: changedProductCount, currentProduct: "Starting...", errors: [] });
+    setLastChanges(null); // Undo only changes returned by the server, never the requested plan.
+    setNetworkError(null);
+    setExecutionProgress({ total: changedProductCount });
 
     // Submit via fetcher (works properly in Shopify embedded apps)
     fetcher.submit(
@@ -1739,25 +1845,6 @@ function BulkEditWizard() {
     fetcher.submit({ intent: "revert", changes: JSON.stringify(lastChanges) }, { method: "POST" });
   };
 
-  // Simulated progress animation while server processes changes
-  useEffect(() => {
-    if (!executionProgress || fetcher.state === "idle") return;
-    const { total } = executionProgress;
-    const intervalMs = Math.max(300, Math.min(800, (total * 500) / total)); // ~0.5s per product
-    const timer = setInterval(() => {
-      setExecutionProgress(prev => {
-        if (!prev) return null;
-        const next = prev.completed + 1;
-        if (next >= prev.total) {
-          // Don't exceed total — wait for server response to finalize
-          return { ...prev, completed: prev.total - 1, currentProduct: "Finishing up..." };
-        }
-        return { ...prev, completed: next, currentProduct: `Processing product ${next + 1} of ${prev.total}...` };
-      });
-    }, intervalMs);
-    return () => clearInterval(timer);
-  }, [executionProgress?.total, fetcher.state]);
-
   useEffect(() => {
     if (fetcher.data?.limitReached) {
       setExecutionProgress(null);
@@ -1769,7 +1856,8 @@ function BulkEditWizard() {
       setExecutionResult(fetcher.data);
       setLastChanges(fetcher.data.undoChanges || null);
       setStep(4);
-      shopify.toast.show(fetcher.data.successCount + " changes applied" + (fetcher.data.errorCount > 0 ? ", " + fetcher.data.errorCount + " errors" : ""));
+      const warning = fetcher.data.success === false || fetcher.data.historyWarning || fetcher.data.errorCount > 0;
+      shopify.toast.show(warning ? "Check the bulk edit results" : `${fetcher.data.successCount} changes applied`, { isError: Boolean(warning) });
     }
     if (fetcher.data?.reverted) {
       if (fetcher.data.errorCount > 0) {
@@ -1786,7 +1874,10 @@ function BulkEditWizard() {
     }
     if (fetcher.data?.networkError) {
       setExecutionProgress(null);
-      setNetworkError(fetcher.data.message);
+      setNetworkError(fetcher.data.message || "The app did not receive a final result.");
+      setLastChanges(null);
+      setExecutionResult(fetcher.data);
+      setStep(4);
     }
   }, [fetcher.data]);
 
@@ -2651,41 +2742,13 @@ function BulkEditWizard() {
             </div>
           </s-box>
 
-          {/* Progress Bar — shown during execution */}
           {executionProgress && (
             <s-box padding="base">
-              <div style={{ padding: "20px", backgroundColor: "#f0f7ff", border: "1px solid #c4d7f2", borderRadius: "12px" }}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "12px" }}>
-                  <div style={{ fontWeight: 700, fontSize: "15px", color: "#1a3a6b" }}>Applying Changes...</div>
-                  <div style={{ fontSize: "14px", fontWeight: 600, color: "#2c6ecb" }}>
-                    Estimated: {executionProgress.completed} / {executionProgress.total} products
-                  </div>
-                </div>
-                <p style={{ fontSize: "13px", margin: "0 0 12px" }}>Keep this tab open until the results appear. You can work in another tab.</p>
-                {/* Progress bar track */}
-                <div style={{ width: "100%", height: "12px", backgroundColor: "#e1e8f0", borderRadius: "6px", overflow: "hidden", position: "relative" }}>
-                  <div style={{
-                    width: `${executionProgress.total > 0 ? (executionProgress.completed / executionProgress.total) * 100 : 0}%`,
-                    height: "100%",
-                    background: "linear-gradient(90deg, #2c6ecb, #008060)",
-                    borderRadius: "6px",
-                    transition: "width 0.4s ease",
-                    position: "relative",
-                  }}>
-                    <div style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, background: "linear-gradient(90deg, transparent, rgba(255,255,255,0.3), transparent)", animation: "shimmer 1.5s infinite" }} />
-                  </div>
-                </div>
-                {/* Percentage */}
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: "8px" }}>
-                  <div style={{ fontSize: "12px", color: "#637381", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: "70%" }}>
-                    Updating: {executionProgress.currentProduct}
-                  </div>
-                  <div style={{ fontSize: "13px", fontWeight: 600, color: "#2c6ecb" }}>
-                    {executionProgress.total > 0 ? Math.round((executionProgress.completed / executionProgress.total) * 100) : 0}%
-                  </div>
-                </div>
+              <div role="status" aria-live="polite" style={{ ...styles.card, backgroundColor: "#f0f7ff" }}>
+                <strong>Waiting for bulk edit results</strong>
+                <p>Submitted {changes.length} changes across {executionProgress.total} products. This is not confirmation that prices were saved.</p>
+                <p>Keep this tab open until the results appear. You can work in another tab.</p>
               </div>
-              <style>{`@keyframes shimmer { 0% { transform: translateX(-100%); } 100% { transform: translateX(100%); } }`}</style>
             </s-box>
           )}
 
@@ -2710,7 +2773,7 @@ function BulkEditWizard() {
                 onClick={handleExecute}
                 disabled={changes.length === 0 || !!executionProgress || !!priceAudit?.blocked}
               >
-                {executionProgress ? `Applying... ${executionProgress.completed}/${executionProgress.total}` : `Apply ${changes.length} Change${changes.length !== 1 ? "s" : ""}`}
+                {executionProgress ? "Waiting for results…" : `Apply ${changes.length} Change${changes.length !== 1 ? "s" : ""}`}
               </button>
             </div>
           </div>
@@ -2742,16 +2805,16 @@ function BulkEditWizard() {
               {networkError || executionResult.networkError ? (
                 <>
                   <div style={{ fontSize: "40px", marginBottom: "12px", lineHeight: 1 }}>⚠️</div>
-                  <s-text variant="headingLg" fontWeight="bold">Connection Interrupted</s-text>
+                  <s-text variant="headingLg" fontWeight="bold">{executionResult.status === "not_started" ? "Edit did not start" : "Connection Interrupted"}</s-text>
                   <div style={{ fontSize: "14px", color: "#637381", marginTop: "8px", maxWidth: "480px", margin: "8px auto 0" }}>
                     {networkError || "The connection was lost during execution. Some changes may have been applied."}
                   </div>
                 </>
               ) : (
                 <>
-                  <div style={{ fontSize: "40px", marginBottom: "12px", lineHeight: 1 }}>{executionResult.errorCount === 0 ? "✅" : "⚠️"}</div>
+                  <div style={{ fontSize: "40px", marginBottom: "12px", lineHeight: 1 }}>{executionResult.errorCount === 0 && !executionResult.historyWarning && executionResult.successCount > 0 ? "✅" : "⚠️"}</div>
                   <s-text variant="headingLg" fontWeight="bold">
-                    {executionResult.errorCount === 0 ? "All Changes Applied Successfully" : "Changes Applied with Some Errors"}
+                    {executionResult.historyWarning ? "Check the edit history record" : executionResult.status === "needs_verification" ? "Some changes could not be verified" : !executionResult.successCount ? "No changes confirmed" : executionResult.errorCount > 0 ? "Some changes need your attention" : "All Changes Applied Successfully"}
                   </s-text>
                 </>
               )}
@@ -2759,12 +2822,12 @@ function BulkEditWizard() {
           </s-box>
 
           {/* Network error guidance */}
-          {(networkError || executionResult.networkError) && (
+          {(networkError || executionResult.networkError) && executionResult.status !== "not_started" && (
             <s-box padding="base">
               <div style={{ padding: "16px", backgroundColor: "#fef8e8", border: "1px solid #f5d680", borderRadius: "10px" }}>
                 <div style={{ fontWeight: 700, color: "#916a00", marginBottom: "8px" }}>What happened?</div>
                 <div style={{ fontSize: "13px", color: "#4a3800", lineHeight: "1.6" }}>
-                  Your internet connection dropped while changes were being applied. The server may have processed some or all of your changes before the connection was lost.
+                  The app did not receive a final result. Do not repeat the edit until you check what was saved.
                 </div>
                 <div style={{ fontWeight: 700, color: "#916a00", marginTop: "12px", marginBottom: "6px" }}>What should you do?</div>
                 <div style={{ fontSize: "13px", color: "#4a3800", lineHeight: "1.6" }}>
@@ -2792,9 +2855,22 @@ function BulkEditWizard() {
                 )}
                 <div style={styles.summaryCard("#2c6ecb")}>
                   <div style={{ fontSize: "32px", fontWeight: 700 }}>{executionResult.totalProducts}</div>
-                  <div style={{ fontSize: "13px", color: "#637381", marginTop: "4px" }}>Products Processed</div>
+                  <div style={{ fontSize: "13px", color: "#637381", marginTop: "4px" }}>Products in the submitted edit</div>
                 </div>
               </div>
+            </s-box>
+          )}
+
+          {(executionResult.unknownCount > 0 || executionResult.skippedCount > 0) && (
+            <s-box padding="base">
+              {executionResult.unknownCount > 0 && <p>{executionResult.unknownCount} changes have an unconfirmed outcome. Check Shopify before retrying.</p>}
+              {executionResult.skippedCount > 0 && <p>{executionResult.skippedCount} changes were not attempted.</p>}
+            </s-box>
+          )}
+          {(executionResult.runId || executionResult.historyWarning) && (
+            <s-box padding="base">
+              {executionResult.runId && <p>History reference: <code>{executionResult.runId}</code></p>}
+              {executionResult.historyWarning && <p role="alert">{executionResult.historyWarning}</p>}
             </s-box>
           )}
 
@@ -2813,7 +2889,7 @@ function BulkEditWizard() {
 
           <s-box padding="base">
             <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", justifyContent: "center" }}>
-              {lastChanges?.length > 0 && !networkError && !executionResult.networkError && (
+              {lastChanges?.length > 0 && !networkError && !executionResult.networkError && !executionResult.historyWarning && !["processing", "needs_verification", "history_error"].includes(executionResult.status) && (
                 <button style={styles.dangerBtn(true)} onClick={handleRevert} disabled={isExecuting}>
                   {isExecuting ? "Reverting..." : "↩ Undo All Changes"}
                 </button>

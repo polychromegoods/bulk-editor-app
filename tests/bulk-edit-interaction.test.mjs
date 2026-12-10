@@ -183,6 +183,27 @@ afterEach(() => {
 });
 
 describe("Bulk Edit actual component interactions (synthetic products only)", () => {
+  it.each([
+    [{ networkError: true, message: "Connection interrupted" }, "Connection Interrupted"],
+    [{ success: false, successCount: 0, errorCount: 1, errors: [{ product: "Selection", errors: ["Nothing was applied"] }] }, "No changes confirmed"],
+    [{ success: false, successCount: 1, errorCount: 0, historyWarning: "History could not be finalized", runId: "receipt-1" }, "Check the edit history record"],
+    [{ success: true, successCount: 12, errorCount: 0, runId: "receipt-2" }, "All Changes Applied Successfully"],
+  ])("waits for the server before reporting the outcome: %s", (reply, heading) => {
+    mount(); hoodiePrice(); change(allCheckbox()); clickButton("Continue to Configure →");
+    addPriceChange(); clickButton("Review Changes →"); clickButton("Apply 12 Changes");
+    clickButton("Yes, Apply Changes");
+    const channel = io.channels.find(c => c.submit.mock.calls.some(([p]) => p.intent === "execute"));
+    act(() => channel.publish({state: "submitting"}));
+    act(() => vi.advanceTimersByTime(10000));
+    expect(text(mounted.root)).toContain("Waiting for bulk edit results");
+    expect(text(mounted.root)).not.toContain("Processing product");
+    act(() => channel.publish({state: "idle", data: reply}));
+    expect(text(mounted.root)).toContain(heading);
+    if (reply.runId) expect(text(mounted.root)).toContain(reply.runId);
+    if (!reply.success) expect(text(mounted.root)).not.toContain("All Changes Applied Successfully");
+    expect(submitted("execute")).toHaveLength(1);
+  });
+
   it("puts Configure modification controls and active inputs before Selected products and keeps the roster on Review", () => {
     mount();
     hoodiePrice();

@@ -112,3 +112,73 @@ export async function preflightVariantPriceChanges(admin, productId, changes) {
     if (sizeOption) verifySizeOption(variant, sizeOption);
   }
 }
+
+function savedPriceError(reason) {
+  // This runs after Shopify accepted a mutation. Never claim nothing was applied
+  // or retry a write when its saved state cannot be established.
+  return new Error(`Shopify did not confirm the expected saved by-size price. ${reason} Check the product before retrying.`);
+}
+
+function savedAmount(value) {
+  try {
+    return amount(value, "price");
+  } catch {
+    // Keep preflight's "nothing was applied" wording out of post-write errors.
+    throw savedPriceError("A selected variant's price is missing or invalid.");
+  }
+}
+
+export async function verifyVariantPriceChanges(admin, productId, changes) {
+  // Ordinary price/compare-at edits keep their existing verification behavior.
+  const bySizeChanges = changes.filter(change => change.field === "price" && change.modificationType === "by_size");
+  if (!bySizeChanges.length) return;
+  if (typeof productId !== "string" || !productId) throw savedPriceError("The expected product is missing.");
+
+  const prices = new Map();
+  const reviewed = new Map();
+  for (const change of bySizeChanges) {
+    if (typeof change.variantId !== "string" || !change.variantId) {
+      throw savedPriceError("A selected price variant is missing.");
+    }
+    const expectedPrice = savedAmount(change.newValue);
+    if (prices.has(change.variantId) && prices.get(change.variantId) !== expectedPrice) {
+      throw savedPriceError("The selected variant has conflicting expected prices.");
+    }
+    prices.set(change.variantId, expectedPrice);
+    reviewed.set(change.variantId, change);
+  }
+
+  const ids = [...prices.keys()];
+  for (let offset = 0; offset < ids.length; offset += 250) {
+    const chunk = ids.slice(offset, offset + 250);
+    let result;
+    try {
+      const response = await admin.graphql(`#graphql
+        query VerifyVariantPrices($ids: [ID!]!) {
+          nodes(ids: $ids) {
+            ... on ProductVariant { id product { id } price }
+          }
+        }`, { variables: { ids: chunk } });
+      result = await response.json();
+    } catch {
+      throw savedPriceError("The selected variants' saved prices could not be read.");
+    }
+    if (result?.errors?.length || !Array.isArray(result?.data?.nodes)
+        || result.data.nodes.length !== chunk.length) {
+      throw savedPriceError("Shopify did not return a complete saved price check.");
+    }
+
+    const expected = new Set(chunk);
+    for (const variant of result.data.nodes) {
+      if (!variant || !expected.delete(variant.id) || variant.product?.id !== productId) {
+        throw savedPriceError("A selected price variant is missing, unrelated, duplicated, or belongs to another product.");
+      }
+      // Compare each ID's own target, not an unordered set of returned amounts.
+      if (savedAmount(variant.price) !== prices.get(variant.id)) {
+        const change = reviewed.get(variant.id);
+        throw savedPriceError(`The saved price for ${change.variantTitle || variant.id} does not match: reviewed $${change.newValue}, Shopify returned $${variant.price}.`);
+      }
+    }
+    if (expected.size) throw savedPriceError("A selected price variant is missing.");
+  }
+}

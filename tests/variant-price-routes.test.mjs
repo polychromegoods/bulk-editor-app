@@ -4,8 +4,9 @@ const mocks = vi.hoisted(() => ({
   graphql: vi.fn(), authenticate: vi.fn(),
   prisma: {
     shopPlan: { findUnique: vi.fn(), create: vi.fn(), update: vi.fn() },
-    bulkEdit: { create: vi.fn() },
+    bulkEdit: { create: vi.fn(), update: vi.fn() },
     priceHistory: { createMany: vi.fn() },
+    $transaction: vi.fn(),
   },
 }));
 vi.mock("../app/shopify.server", () => ({ authenticate: { admin: mocks.authenticate } }));
@@ -40,7 +41,7 @@ function shopify({ nodes = [live(), live(LARGE, "50.00", "60.00")], readResult, 
   mocks.graphql.mockImplementation(async (query, { variables } = {}) => {
     // An excluded sibling must never occur in query variables OR mutations.
     expect(JSON.stringify(variables)).not.toContain(EXCLUDED);
-    if (query.includes("query VariantPricesBefore")) {
+    if (query.includes("query VariantPricesBefore") || query.includes("query VerifyVariantPrices")) {
       expect(query).toContain("nodes(ids: $ids)");
       expect(query).not.toMatch(/\bvariants\s*\(/);
       expect(variables.ids.every(id => [SMALL, LARGE, BLUE_SMALL].includes(id))).toBe(true);
@@ -65,6 +66,8 @@ beforeEach(() => {
   mocks.authenticate.mockResolvedValue({ admin: { graphql: mocks.graphql }, session: { shop: "offline.myshopify.com" } });
   mocks.prisma.shopPlan.findUnique.mockResolvedValue({ plan: "unlimited" });
   mocks.prisma.bulkEdit.create.mockResolvedValue({ id: "price-run" });
+  mocks.prisma.bulkEdit.update.mockResolvedValue({ id: "price-run" });
+  mocks.prisma.$transaction.mockImplementation(callback => callback(mocks.prisma));
   mocks.prisma.priceHistory.createMany.mockResolvedValue({ count: 1 });
   mocks.prisma.shopPlan.update.mockResolvedValue({});
   shopify();
@@ -173,9 +176,11 @@ describe("actual execute action: reviewed size price edits (fully offline)", () 
     expect(result).toMatchObject({ successCount: 2, errorCount: 0, totalProducts: 1 });
     expect(result.undoChanges).toHaveLength(2);
     expect(result.undoChanges.map(row => row.variantId)).toEqual([SMALL, BLUE_SMALL]);
-    expect(reads()).toHaveLength(1);
+    expect(reads()).toHaveLength(2);
     expect(reads()[0][1].variables).toEqual({ ids: [SMALL, BLUE_SMALL] });
     expect(reads()[0][0]).toMatch(/selectedOptions\s*\{\s*name\s+value\s*\}/);
+    expect(reads()[1][0]).toContain("query VerifyVariantPrices");
+    expect(reads()[1][1].variables).toEqual({ ids: [SMALL, BLUE_SMALL] });
     expect(writes()).toHaveLength(1);
     expect(writes()[0][1].variables).toEqual({ productId: PRODUCT, variants: [
       { id: SMALL, price: "39.99" }, { id: BLUE_SMALL, price: "39.99" },

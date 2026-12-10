@@ -9,8 +9,9 @@ const mocks = vi.hoisted(() => ({
   authenticate: vi.fn(),
   prisma: {
     shopPlan: { findUnique: vi.fn(), create: vi.fn(), update: vi.fn() },
-    bulkEdit: { create: vi.fn() },
+    bulkEdit: { create: vi.fn(), update: vi.fn(), findFirst: vi.fn() },
     priceHistory: { createMany: vi.fn(), findMany: vi.fn(), create: vi.fn() },
+    $transaction: vi.fn(),
   },
   render: false,
   hookIndex: 0,
@@ -105,6 +106,9 @@ beforeEach(() => {
   mocks.authenticate.mockResolvedValue({ admin: mocks.admin, session: { shop: "test.myshopify.com" } });
   mocks.prisma.shopPlan.findUnique.mockResolvedValue({ plan: "unlimited" });
   mocks.prisma.bulkEdit.create.mockResolvedValue({ id: "run1" });
+  mocks.prisma.bulkEdit.update.mockResolvedValue({ id: "run1" });
+  mocks.prisma.bulkEdit.findFirst.mockResolvedValue({ id: "run1", status: "completed" });
+  mocks.prisma.$transaction.mockImplementation(callback => callback(mocks.prisma));
   mocks.prisma.priceHistory.createMany.mockResolvedValue({ count: 1 });
   mocks.prisma.priceHistory.findMany.mockResolvedValue([]);
   mocks.loader = {

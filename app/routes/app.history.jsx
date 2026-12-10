@@ -1,5 +1,5 @@
-import { useState, useEffect, useRef, useCallback } from "react";
-import { useLoaderData, useFetcher, useNavigate } from "react-router";
+import { useState, useEffect, useCallback } from "react";
+import { useLoaderData, useFetcher, useNavigate, useRevalidator } from "react-router";
 import { useAppBridge } from "@shopify/app-bridge-react";
 import { boundary } from "@shopify/shopify-app-react-router/server";
 import { authenticate } from "../shopify.server";
@@ -8,23 +8,37 @@ import { displayHistoryValue, variantUpdateErrors } from "../lib/variant-title";
 import { prepareVariantTitleChanges, verifyVariantTitleChanges } from "../lib/variant-title.server";
 import { INVENTORY_EDIT_FIELDS } from "../lib/variant-inventory";
 import { mergeVariantInventoryInput, prepareVariantInventoryChanges, verifyVariantInventoryChanges } from "../lib/variant-inventory.server";
+import { historyRunState, historyRunUndoError, isHistoryDetailConfirmed, isHistoryDetailUnverified, isHistoryRunActionable } from "../lib/history-runs";
+
+const runHeaderSelect = { id: true, name: true, status: true, createdAt: true, updatedAt: true, productCount: true };
 
 export const loader = async ({ request }) => {
   const { session } = await authenticate.admin(request);
   const shop = session.shop;
   const url = new URL(request.url);
-  const page = parseInt(url.searchParams.get("page") || "1", 10);
+  const requestedPage = Number(url.searchParams.get("page") || 1);
+  const page = Number.isSafeInteger(requestedPage) && requestedPage > 0 ? requestedPage : 1;
   const search = url.searchParams.get("search") || "";
   const source = url.searchParams.get("source") || "";
   const pageSize = 50;
 
   const where = { shop };
   if (search) {
-    where.productTitle = { contains: search };
+    where.productTitle = { contains: search, mode: "insensitive" };
   }
   if (source) {
     where.changeSource = source;
   }
+
+  // BulkEdit has no product title or source columns. Match active filters using
+  // saved detail across ALL pages, never just the current 50 detail rows.
+  // Header-only runs cannot be matched to product/source filters safely.
+  const matchingRuns = search || source ? await prisma.priceHistory.findMany({
+    where: { ...where, bulkEditId: { not: null } },
+    select: { bulkEditId: true },
+    distinct: ["bulkEditId"],
+  }) : null;
+  const runWhere = { shop, ...(matchingRuns ? { id: { in: matchingRuns.map(row => row.bulkEditId) } } : {}) };
 
   // Get history grouped by bulkEditId
   const [history, totalCount, bulkEdits] = await Promise.all([
@@ -36,16 +50,26 @@ export const loader = async ({ request }) => {
     }),
     prisma.priceHistory.count({ where }),
     prisma.bulkEdit.findMany({
-      where: { shop },
+      where: runWhere,
       orderBy: { createdAt: "desc" },
       take: 50,
+      select: runHeaderSelect,
     }),
   ]);
 
+  // A detail page can include runs older than the recent-run list. Fetch their
+  // headers too so a missing recent header never grants an unsafe action.
+  const recentIds = new Set(bulkEdits.map(run => run.id));
+  const olderIds = [...new Set(history.map(row => row.bulkEditId).filter(id => id && !recentIds.has(id)))];
+  const olderHeaders = olderIds.length ? await prisma.bulkEdit.findMany({
+    where: { shop, id: { in: olderIds } },
+    select: runHeaderSelect,
+  }) : [];
+  const historyRunHeaders = [...bulkEdits, ...olderHeaders];
   const totalPages = Math.ceil(totalCount / pageSize);
 
-  // Compute summary stats (exclude failed entries from price stats)
-  let stats = { totalChanges: 0, decreaseCount: 0, increaseCount: 0, totalSaved: "0.00", totalIncreased: "0.00", failedCount: 0 };
+  // Compute summary stats (failed or ambiguous targets are not confirmed prices).
+  let stats = null;
   try {
     const totalChanges = await prisma.priceHistory.count({ where: { shop } });
     const failedCount = await prisma.priceHistory.count({ where: { shop, changeSource: "bulk_edit_failed" } });
@@ -56,7 +80,7 @@ export const loader = async ({ request }) => {
         COALESCE(SUM(CASE WHEN CAST("newPrice" AS DOUBLE PRECISION) < CAST("oldPrice" AS DOUBLE PRECISION) THEN CAST("oldPrice" AS DOUBLE PRECISION) - CAST("newPrice" AS DOUBLE PRECISION) ELSE 0 END), 0) as total_saved,
         COALESCE(SUM(CASE WHEN CAST("newPrice" AS DOUBLE PRECISION) > CAST("oldPrice" AS DOUBLE PRECISION) THEN CAST("newPrice" AS DOUBLE PRECISION) - CAST("oldPrice" AS DOUBLE PRECISION) ELSE 0 END), 0) as total_increased
       FROM "PriceHistory" WHERE shop = $1
-        AND "changeSource" != 'bulk_edit_failed'
+        AND "changeSource" NOT IN ('bulk_edit_failed', 'bulk_edit_unknown', 'bulk_edit_unverified')
         AND "changeType" IN ('price', 'compareAtPrice', 'automation', 'automation_compare')
         AND "oldPrice" ~ '^[0-9]+(\\.[0-9]+)?$'
         AND "newPrice" ~ '^[0-9]+(\\.[0-9]+)?$'`,
@@ -74,8 +98,10 @@ export const loader = async ({ request }) => {
       };
     }
   } catch (err) {
-    console.error("Stats query failed, using fallback:", err.message);
-    stats.totalChanges = totalCount;
+    console.error("Stats query failed; saved-detail totals unavailable:", err.message);
+    // A failed aggregate cannot truthfully report exact zero totals. Detail
+    // pagination still has its own accurate filtered count.
+    stats = null;
   }
 
   return {
@@ -86,6 +112,7 @@ export const loader = async ({ request }) => {
     search,
     source,
     bulkEdits,
+    historyRunHeaders,
     stats,
   };
 };
@@ -105,11 +132,18 @@ export const action = async ({ request }) => {
     const bulkEditId = formData.get("bulkEditId");
     if (!bulkEditId) return { success: false, error: "No bulk edit ID provided" };
 
-    // Get all history records for this run — exclude failed entries (can't undo something that never applied)
-    const records = await prisma.priceHistory.findMany({
-      where: { shop, bulkEditId, changeSource: { notIn: ["manual_revert", "bulk_edit_failed"] } },
+    // Enforce the same status restriction as the UI before reading detail or
+    // issuing ANY Shopify request. Missing/legacy headers are unconfirmed too.
+    const run = await prisma.bulkEdit.findFirst({ where: { id: bulkEditId, shop } });
+    const statusError = historyRunUndoError(run);
+    if (statusError) return { success: false, error: statusError };
+
+    // Never undo failed entries or ambiguous targets that were not confirmed applied.
+    const savedRecords = await prisma.priceHistory.findMany({
+      where: { shop, bulkEditId, changeSource: { notIn: ["manual_revert", "bulk_edit_failed", "bulk_edit_unknown", "bulk_edit_unverified"] } },
       orderBy: { createdAt: "desc" },
     });
+    const records = savedRecords.filter(rec => rec.changeSource !== "manual_revert" && isHistoryDetailConfirmed(rec));
 
     if (records.length === 0) return { success: false, error: "No changes found for this run" };
 
@@ -313,14 +347,18 @@ export const action = async ({ request }) => {
 };
 
 export default function HistoryPage() {
-  const { history, totalCount, page, totalPages, search, source, bulkEdits, stats } = useLoaderData();
+  const { history, totalCount, page, totalPages, search, source, bulkEdits = [], historyRunHeaders = bulkEdits, stats } = useLoaderData();
   const fetcher = useFetcher();
   const navigate = useNavigate();
+  const revalidator = useRevalidator();
   const shopify = useAppBridge();
   const [searchValue, setSearchValue] = useState(search);
   const [showClearConfirm, setShowClearConfirm] = useState(false);
   const [expandedRuns, setExpandedRuns] = useState(new Set());
   const [revertingRun, setRevertingRun] = useState(null);
+  const runHeadersById = new Map(historyRunHeaders.map(run => [run.id, run]));
+
+  useEffect(() => { setSearchValue(search); }, [search]);
 
   // Group history entries by bulkEditId (or by date if no bulkEditId)
   const groupedHistory = (() => {
@@ -425,13 +463,15 @@ export default function HistoryPage() {
   };
 
   const handleRevertRun = (bulkEditId) => {
+    if (!isHistoryRunActionable(runHeadersById.get(bulkEditId))) return;
     setRevertingRun(bulkEditId);
     fetcher.submit({ intent: "revert_run", bulkEditId }, { method: "POST" });
   };
 
   const handleCloneRun = (bulkEditId) => {
+    if (!isHistoryRunActionable(runHeadersById.get(bulkEditId))) return;
     // Navigate to bulk edit with clone parameter
-    navigate(`/app/bulk-edit?clone=${bulkEditId}`);
+    navigate(`/app/bulk-edit?clone=${encodeURIComponent(bulkEditId)}`);
   };
 
   const handleNextPage = useCallback(() => {
@@ -477,12 +517,13 @@ export default function HistoryPage() {
       )}
 
       {/* Stats summary */}
-      {stats.totalChanges > 0 && (
-        <s-section>
+      {stats?.totalChanges > 0 && (
+        <s-section heading="Saved detail totals (all history)">
+          <p style={{ fontSize: "12px", color: "#637381" }}>These totals count saved detail rows, not complete run outcomes. Price totals exclude failed, unknown-outcome, and unverified rows.</p>
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(100px, 1fr))", gap: "8px" }}>
             <div style={{ padding: "12px", border: "1px solid #e1e3e5", borderRadius: "10px", textAlign: "center", borderTop: "3px solid #2c6ecb" }}>
               <div style={{ fontSize: "20px", fontWeight: 700, color: "#202223" }}>{stats.totalChanges.toLocaleString()}</div>
-              <div style={{ fontSize: "11px", color: "#637381" }}>Total Changes</div>
+              <div style={{ fontSize: "11px", color: "#637381" }}>Saved detail rows</div>
             </div>
             <div style={{ padding: "12px", border: "1px solid #e1e3e5", borderRadius: "10px", textAlign: "center", borderTop: "3px solid #1a7f37" }}>
               <div style={{ fontSize: "20px", fontWeight: 700, color: "#1a7f37" }}>{stats.decreaseCount.toLocaleString()}</div>
@@ -498,10 +539,6 @@ export default function HistoryPage() {
                 <div style={{ fontSize: "11px", color: "#b71c1c" }}>Failed</div>
               </div>
             )}
-            <div style={{ padding: "12px", border: "1px solid #e1e3e5", borderRadius: "10px", textAlign: "center", borderTop: "3px solid #637381" }}>
-              <div style={{ fontSize: "20px", fontWeight: 700, color: "#202223" }}>{bulkEdits.length}</div>
-              <div style={{ fontSize: "11px", color: "#637381" }}>Bulk Edits</div>
-            </div>
           </div>
         </s-section>
       )}
@@ -528,6 +565,7 @@ export default function HistoryPage() {
             <option value="">All Sources</option>
             <option value="bulk_edit">Bulk Edit</option>
             <option value="bulk_edit_failed">Failed</option>
+            <option value="bulk_edit_unknown">Outcome Unknown (Needs Verification)</option>
             <option value="bulk_edit_unverified">Needs Verification</option>
             <option value="manual_revert">Manual Revert</option>
             <option value="automation">Automation</option>
@@ -543,16 +581,47 @@ export default function HistoryPage() {
         </div>
       </s-section>
 
+      <s-section heading="Recent bulk edits">
+        <div style={{ display: "flex", alignItems: "center", gap: "12px", flexWrap: "wrap" }}>
+          <p style={{ flex: 1, fontSize: "12px", color: "#637381" }}>
+            Up to 50 recent run headers. Run status is separate from saved detail; no rows does not mean no products changed.
+          </p>
+          <button type="button" onClick={() => revalidator.revalidate()} disabled={revalidator.state !== "idle"}
+            style={{ padding: "6px 10px", border: "1px solid #c4cdd5", borderRadius: "6px", backgroundColor: "white", cursor: "pointer" }}>
+            {revalidator.state === "idle" ? "Refresh history" : "Refreshing…"}
+          </button>
+        </div>
+        {(search || source) && <p style={{ fontSize: "12px", color: "#637381" }}>
+          Active product/source filters apply to saved detail. Only runs with matching saved detail are shown; header-only runs cannot be matched and are hidden. Clear filters to see them.
+        </p>}
+        {bulkEdits.length === 0 ? <p style={{ fontSize: "14px", color: "#637381" }}>
+          {search || source ? "No recent bulk edit runs match these filters." : "No bulk edit run headers recorded yet. Older saved detail can still appear below."}
+        </p> : <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+          {bulkEdits.map(run => {
+            const state = historyRunState(run);
+            return <article key={run.id} style={{ padding: "12px 16px", border: "1px solid #e1e3e5", borderRadius: "10px", backgroundColor: "white" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                <strong style={{ fontSize: "14px" }}>{run.name || "Bulk Edit"}</strong>
+                <span style={badgeStyle(state.tone)}>{state.label}</span>
+              </div>
+              <div style={{ fontSize: "12px", color: "#637381", marginTop: "4px" }}>Run ID: <code>{run.id}</code></div>
+              <div style={{ fontSize: "12px", color: "#637381", marginTop: "4px" }}>Started {new Date(run.createdAt).toLocaleString()}</div>
+              <p style={{ fontSize: "13px", color: "#637381", marginBottom: 0 }}>{state.guidance}</p>
+            </article>;
+          })}
+        </div>}
+      </s-section>
+
       {/* Grouped edit runs */}
       {groupedHistory.length === 0 ? (
-        <s-section>
+        <s-section heading="Saved change detail">
           <s-box padding="loose" borderWidth="base" borderRadius="base">
             <s-stack direction="block" gap="base" align="center">
               <div style={{ fontSize: "32px" }}>📋</div>
               <s-text tone="subdued">
                 {search || source
-                  ? "No price changes match your filters."
-                  : "No price changes recorded yet. Use Bulk Edit to make changes and they will appear here."}
+                  ? "No saved change detail matches your filters."
+                  : "No saved change detail is available. Check recent bulk edit status above; an empty history does not confirm that no changes were applied."}
               </s-text>
               <s-button onClick={() => navigate("/app/bulk-edit")}>
                 Go to Bulk Edit
@@ -561,20 +630,24 @@ export default function HistoryPage() {
           </s-box>
         </s-section>
       ) : (
-        <s-section>
+        <s-section heading="Saved change detail">
+          <p style={{ fontSize: "12px", color: "#637381" }}>Counts and net values below cover matching saved rows on this page only, not an entire run. Older runs may have incomplete or cleared history.</p>
           <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
             {groupedHistory.map((run) => {
               const isExpanded = expandedRuns.has(run.id);
-              const reversibleEntries = run.entries.filter(e => e.changeSource !== "bulk_edit_failed");
-              const successEntries = reversibleEntries.filter(e => e.changeSource !== "bulk_edit_unverified");
-              const unverifiedCount = reversibleEntries.length - successEntries.length;
+              const header = runHeadersById.get(run.id);
+              const state = historyRunState(header);
+              const canAct = isHistoryRunActionable(header);
+              const successEntries = run.entries.filter(isHistoryDetailConfirmed);
+              const reversibleEntries = successEntries.filter(e => e.changeSource !== "manual_revert");
+              const unverifiedCount = run.entries.filter(isHistoryDetailUnverified).length;
               const failedEntries = run.entries.filter(e => e.changeSource === "bulk_edit_failed");
               const changeCount = successEntries.length;
               const failedCount = failedEntries.length;
               const isRevert = run.source === "manual_revert";
               const isFailed = failedCount === run.entries.length;
               const hasFailures = failedCount > 0 || unverifiedCount > 0;
-              const uniqueProducts = [...new Set(run.entries.map(e => e.productTitle))];
+              const uniqueProducts = [...new Set(run.entries.map(e => e.productId))];
               const priceFields = ["price", "compareAtPrice", "cost", "automation", "automation_compare"];
               // Only compute net change from successful entries
               const netChange = successEntries.reduce((sum, e) => {
@@ -593,43 +666,48 @@ export default function HistoryPage() {
                 <div key={run.id} style={{ border: `1px solid ${borderColor}`, borderRadius: "12px", overflow: "hidden", backgroundColor: "white", borderLeft: isFailed ? "4px solid #d72c0d" : hasFailures ? "4px solid #ffc453" : undefined }}>
                   {/* Run header - always visible */}
                   <div
-                    style={{ padding: "12px 16px", cursor: "pointer", backgroundColor: isExpanded ? "#f9fafb" : "white", transition: "background-color 0.15s" }}
-                    onClick={() => toggleExpand(run.id)}
+                    style={{ padding: "12px 16px", backgroundColor: isExpanded ? "#f9fafb" : "white", transition: "background-color 0.15s" }}
                   >
                     <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
-                      <span style={{ fontSize: "14px", transform: isExpanded ? "rotate(90deg)" : "rotate(0deg)", transition: "transform 0.15s", flexShrink: 0 }}>▶</span>
+                      <button type="button" onClick={() => toggleExpand(run.id)} aria-expanded={isExpanded}
+                        aria-label={`${isExpanded ? "Hide" : "Show"} saved detail for ${run.name}`}
+                        style={{ fontSize: "14px", transform: isExpanded ? "rotate(90deg)" : "rotate(0deg)", transition: "transform 0.15s", flexShrink: 0, border: "none", background: "transparent", cursor: "pointer", padding: "6px" }}>▶</button>
                       <div style={{ flex: 1, minWidth: 0 }}>
                         <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
                           <span style={{ fontWeight: 700, fontSize: "14px", color: "#202223" }}>{run.name}</span>
                           {changeCount > 0 && (
                             <span style={badgeStyle(isRevert ? "warning" : "success")}>
-                              {changeCount} change{changeCount !== 1 ? "s" : ""}
+                              {changeCount} confirmed row{changeCount !== 1 ? "s" : ""}
                             </span>
                           )}
                           {failedCount > 0 && (
                             <span style={badgeStyle("critical")}>
-                              {failedCount} failed
+                              {failedCount} failed row{failedCount !== 1 ? "s" : ""}
                             </span>
                           )}
                           {unverifiedCount > 0 && (
                             <span style={badgeStyle("warning")}>{unverifiedCount} needs verification</span>
                           )}
-                          <span style={badgeStyle(isRevert ? "warning" : isFailed ? "critical" : "default")}>
-                            {run.source === "bulk_edit_failed" ? "failed" : run.source.replace(/_/g, " ")}
+                          <span style={badgeStyle(run.entries[0].bulkEditId ? state.tone : "default")}>
+                            {run.entries[0].bulkEditId ? state.label : (run.source || "unknown source").replace(/_/g, " ")}
                           </span>
                         </div>
                         <div style={{ fontSize: "12px", color: "#637381", marginTop: "2px" }}>
-                          {uniqueProducts.length} product{uniqueProducts.length !== 1 ? "s" : ""} • {new Date(run.createdAt).toLocaleString()}
+                          {uniqueProducts.length} product{uniqueProducts.length !== 1 ? "s" : ""} in saved rows on this page • {new Date(run.createdAt).toLocaleString()}
+                          {run.entries[0].bulkEditId && <span style={{ marginLeft: "8px" }}>Run ID: <code>{run.id}</code></span>}
                           {netChange !== 0 && (
                             <span style={{ marginLeft: "8px", color: netChange < 0 ? "#d72c0d" : "#1a7f37", fontWeight: 600 }}>
-                              Net: {netChange > 0 ? "+" : ""}{formatDiff(netChange)}
+                              Saved-row net: {formatDiff(netChange)}
                             </span>
                           )}
                         </div>
+                        {run.entries[0].bulkEditId && !canAct && (
+                          <p style={{ fontSize: "12px", color: "#637381", marginBottom: 0 }}>{state.guidance}</p>
+                        )}
                       </div>
                       {/* Action buttons — hide for fully-failed runs (nothing to undo) */}
-                      <div style={{ display: "flex", gap: "6px", flexShrink: 0 }} onClick={(e) => e.stopPropagation()}>
-                        {!isRevert && !isFailed && reversibleEntries.length > 0 && run.entries[0].bulkEditId && (
+                      <div style={{ display: "flex", gap: "6px", flexShrink: 0 }}>
+                        {canAct && !isRevert && !isFailed && reversibleEntries.length > 0 && run.entries[0].bulkEditId && (
                           <>
                             <button
                               onClick={() => handleCloneRun(run.entries[0].bulkEditId)}
@@ -670,6 +748,7 @@ export default function HistoryPage() {
                           <tbody>
                             {run.entries.map((entry) => {
                               const isFail = entry.changeSource === "bulk_edit_failed";
+                              const isUnverified = isHistoryDetailUnverified(entry);
                               const oldPrice = parseFloat(entry.oldPrice);
                               const newPrice = parseFloat(entry.newPrice);
                               const diff = newPrice - oldPrice;
@@ -678,7 +757,7 @@ export default function HistoryPage() {
                                 && displayHistoryValue(entry.newPrice) === entry.newPrice
                                 && !isNaN(oldPrice) && !isNaN(newPrice);
                               return (
-                                <tr key={entry.id} style={{ borderBottom: "1px solid #f1f2f3", backgroundColor: isFail ? "#fef3f2" : "white" }}>
+                                <tr key={entry.id} style={{ borderBottom: "1px solid #f1f2f3", backgroundColor: isFail ? "#fef3f2" : isUnverified ? "#fef8e8" : "white" }}>
                                   <td style={{ padding: "8px 12px", fontWeight: 600, maxWidth: "150px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={entry.productTitle}>
                                     {entry.productTitle}
                                   </td>
@@ -699,12 +778,13 @@ export default function HistoryPage() {
                                     ) : (
                                       formatPrice(entry.newPrice, entry.changeType)
                                     )}
+                                    {isUnverified && <div style={{ fontSize: "11px", fontWeight: 400, color: "#916a00" }}>Reviewed target — not confirmed</div>}
                                   </td>
                                   <td style={{ padding: "8px 12px", textAlign: "right" }}>
                                     {isFail ? (
                                       <span style={{ ...badgeStyle("critical"), fontSize: "10px" }}>Failed</span>
-                                    ) : entry.changeSource === "bulk_edit_unverified" ? (
-                                      <span style={{ ...badgeStyle("warning"), fontSize: "10px" }}>Needs verification</span>
+                                    ) : isUnverified ? (
+                                      <span style={{ ...badgeStyle("warning"), fontSize: "10px" }}>{entry.changeSource === "bulk_edit_unknown" ? "Outcome unknown — needs verification" : "Needs verification"}</span>
                                     ) : isNumeric ? (
                                       <span style={{ color: diff < 0 ? "#d72c0d" : diff > 0 ? "#1a7f37" : "#637381", fontWeight: 600 }}>
                                         {formatDiff(diff)}
@@ -759,7 +839,7 @@ export default function HistoryPage() {
           <div style={{ backgroundColor: "white", borderRadius: "16px", padding: "24px", maxWidth: "400px", width: "90%", boxShadow: "0 20px 60px rgba(0,0,0,0.3)" }}>
             <div style={{ fontSize: "18px", fontWeight: 700, color: "#202223", marginBottom: "8px" }}>Clear All History?</div>
             <div style={{ fontSize: "14px", color: "#637381", marginBottom: "20px" }}>
-              This will permanently delete all {totalCount.toLocaleString()} price change records. This action cannot be undone.
+              This will permanently delete all saved change detail, including rows outside the current filters. Run headers will remain. This action cannot be undone.
             </div>
             <div style={{ display: "flex", gap: "8px", justifyContent: "flex-end" }}>
               <button onClick={() => setShowClearConfirm(false)} style={{ padding: "8px 16px", borderRadius: "8px", border: "1px solid #c4cdd5", backgroundColor: "white", cursor: "pointer", fontSize: "14px" }}>Cancel</button>

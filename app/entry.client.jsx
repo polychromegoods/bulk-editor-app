@@ -20,7 +20,7 @@ const OVERLAY_HTML = `<div id="${OVERLAY_ID}" style="position:fixed;top:0;left:0
 <div style="text-align:center;max-width:420px;padding:32px;background:white;border-radius:16px;box-shadow:0 4px 24px rgba(0,0,0,0.12)">
 <div style="font-size:48px;margin-bottom:16px">&#128225;</div>
 <div style="font-size:20px;font-weight:700;color:#202223;margin-bottom:8px">Connection Lost</div>
-<div style="font-size:14px;color:#637381;line-height:1.5;margin-bottom:24px">Your internet connection was interrupted. Any changes that were already sent to Shopify have been saved. Please check your connection and reload.</div>
+<div style="font-size:14px;color:#637381;line-height:1.5;margin-bottom:24px">The connection was interrupted. If you submitted a bulk edit, its final outcome is not confirmed. Reconnect and check Edit History and the affected products before retrying.</div>
 <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap">
 <button onclick="window.location.reload()" style="padding:10px 20px;border-radius:8px;border:none;background:#2c6ecb;color:white;font-size:14px;font-weight:600;cursor:pointer">Reload Page</button>
 <button onclick="window.location.href='/app/history'" style="padding:10px 20px;border-radius:8px;border:1px solid #c4cdd5;background:white;color:#202223;font-size:14px;font-weight:600;cursor:pointer">View History</button>

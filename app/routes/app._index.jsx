@@ -183,6 +183,7 @@ export const loader = async ({ request }) => {
     prisma.automationRule.count({ where: { shop, enabled: true } }),
     prisma.scheduledEdit.count({ where: { shop, status: "pending" } }),
     prisma.bulkEdit.findMany({
+      select: { id: true, name: true, status: true, productCount: true, createdAt: true },
       where: { shop },
       orderBy: { createdAt: "desc" },
       take: 5,
