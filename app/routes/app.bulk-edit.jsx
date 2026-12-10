@@ -1,3 +1,8 @@
+import SelectedProductsPanel from "../components/SelectedProductsPanel";
+import ExactPriceAudit from "../components/ExactPriceAudit";
+import { auditExactPrice } from "../lib/exact-price-audit";
+import SizePriceEditor from "../components/SizePriceEditor";
+import { buildSizeCatalog, sizeGroups, sizePriceProblem, sizePriceRows, sizeBatchProblem } from "../lib/size-pricing";
 import { activeRules, incompleteRules, isVariantRule, filterCatalog, snapshotSelection, validateReviewedScope, hasDuplicateChanges } from "../lib/bulk-edit-selection";
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { useLoaderData, useFetcher, useNavigate, useRouteError, isRouteErrorResponse, useRevalidator, useLocation } from "react-router";
@@ -188,6 +193,8 @@ export const action = async ({ request }) => {
     const productsPerEdit = PRODUCTS_PER_EDIT[plan] || 15;
 
     // Check product count limit for free tier
+    const capacityError = sizeBatchProblem(changes);
+    if (capacityError) return {success:false, successCount:0, errorCount:1, totalProducts:0, undoChanges:[], errors:[{product:"Selection too large",errors:[capacityError]}]};
     const uniqueProducts = new Set(changes.map(c => c.productId));
     if (productsPerEdit !== Infinity && uniqueProducts.size > productsPerEdit) {
       return { success: false, limitReached: true, currentPlan: plan, productsPerEdit, productsAttempted: uniqueProducts.size };
@@ -904,6 +911,7 @@ function getChangeTypes(fieldValue, allFields) {
   const fields = allFields || EDITABLE_FIELDS;
   const field = fields.find(f => f.value === fieldValue);
   if (!field) return TEXT_CHANGE_TYPES; // metafields default to text
+  if (fieldValue === "price") return [...NUMERIC_CHANGE_TYPES, {value: "by_size", label: "Set prices by size"}];
   if (field.category === "numeric") return NUMERIC_CHANGE_TYPES;
   if (field.category === "text") return TEXT_CHANGE_TYPES;
   if (field.category === "tags") return TAG_CHANGE_TYPES;
@@ -920,6 +928,7 @@ function getFieldDef(fieldValue, allFields) {
    FILTER DEFINITIONS
    ═══════════════════════════════════════════════════════════════ */
 
+const isSizePricing = mod => mod.field === "price" && mod.type === "by_size";
 const EMPTY_PRODUCTS = [];
 const EMPTY_VARIANTS = new Set();
 
@@ -1303,7 +1312,7 @@ function BulkEditWizard() {
   };
   const addFilterRule = () => {
     clearCheckedTargets();
-    setFilterRules((prev) => [...prev, { id: Date.now(), field: "title", operator: "contains", value: "", value2: "", required: true }]);
+    setFilterRules((prev) => [...prev, { id: crypto.randomUUID(), field: "title", operator: "contains", value: "", value2: "", required: true }]);
   };
 
   const updateFilterRule = (id, key, val) => {
@@ -1345,9 +1354,14 @@ function BulkEditWizard() {
   const selected = effectiveSelection?.selected ?? EMPTY_PRODUCTS;
   const excludedVariantIds = effectiveSelection?.excluded ?? EMPTY_VARIANTS;
   const totalVariants = effectiveSelection?.count ?? 0;
+  const sizeCatalog = useMemo(() => buildSizeCatalog(lockedSelection?.selected ?? EMPTY_PRODUCTS, lockedSelection?.excluded ?? EMPTY_VARIANTS), [lockedSelection]);
   const allChecked = filtered.length > 0 && draftSelection.count === catalog.matchIds.size;
   const configure = () => {
     if (!canConfigure || step !== 1) return;
+    // A pricing grid belongs to the just-reviewed selection, not to a future
+    // selection with coincidentally identical size labels.
+    const defaultOption = modifications.some(isSizePricing) ? buildSizeCatalog(draftSelection.selected, draftSelection.excluded).defaultKey : "";
+    setModifications(prev => prev.map(m => isSizePricing(m) ? {...m, sizePrices: {}, sizeOptionKey: defaultOption || ""} : m));
     setLockedSelection({ ...draftSelection, rules: activeRules(filterRules) });
     setStep(2);
   };
@@ -1385,14 +1399,24 @@ function BulkEditWizard() {
   const addMod = () =>
     setModifications((prev) => [
       ...prev,
-      { id: Date.now(), field: "price", type: "exact", value: "", value2: "", rounding: "none", caseInsensitive: true, createRedirect: false, compareAtOption: "none", compareAtValue: "" },
+      { id: crypto.randomUUID(), field: "price", type: "exact", value: "", value2: "", rounding: "none", caseInsensitive: true, createRedirect: false, compareAtOption: "none", compareAtValue: "" },
     ]);
 
+  const addSizePricing = () => {
+    setActivePreset(null);
+    setModifications(prev => [...prev, {id: crypto.randomUUID(), field: "price", type: "by_size", sizeOptionKey: sizeCatalog.defaultKey || "", sizePrices: {}, value: "", rounding: "none", compareAtOption: "none"}]);
+  };
+  const setSizePrice = (id, key, value) => setModifications(prev => prev.map(m => m.id === id && isSizePricing(m)
+    ? {...m, sizePrices: {...m.sizePrices, [key]: value}} : m));
   const updateMod = (id, key, val) =>
     setModifications((prev) =>
       prev.map((m) => {
         if (m.id !== id) return m;
         const updated = { ...m, [key]: val };
+        if (key === "sizeOptionKey") updated.sizePrices = {};
+        if ((key === "type" && (val === "by_size" || m.type === "by_size")) || (key === "field" && m.type === "by_size")) {
+          Object.assign(updated, {sizePrices:{}, sizeOptionKey: val === "by_size" ? sizeCatalog.defaultKey || "" : "", value:"", value2:"", rounding:"none", compareAtOption:"none", compareAtValue:"", _compareAtExpanded:false});
+        }
         // When field changes, reset type to first available for that category
         if (key === "field") {
           const types = getChangeTypes(val, allFields);
@@ -1526,12 +1550,14 @@ function BulkEditWizard() {
     newUnit: modifications.find(mod => mod.field === "weightUnit")?.value || variant.inventoryItem?.measurement?.weight?.unit,
   } : {}, [modifications]);
 
+  const sizeErrors = useMemo(() => modifications.filter(isSizePricing).map(m => sizePriceProblem(sizeCatalog, m)).filter(Boolean), [sizeCatalog, modifications]);
   // ── Build changes ──
   const changes = useMemo(() => {
-    if (modifications.length === 0 || !modifications.every(mod => mod.value)) return [];
-    const result = [];
+    if (modifications.length === 0 || sizeErrors.length || !modifications.every(mod => isSizePricing(mod) || mod.value)) return [];
+    const result = modifications.filter(isSizePricing).flatMap(m => sizePriceRows(sizeCatalog, m));
+    const standardMods = modifications.filter(m => !isSizePricing(m));
     for (const product of selected) {
-      for (const mod of modifications) {
+      for (const mod of standardMods) {
         const fieldDef = getFieldDef(mod.field, allFields);
         if (!fieldDef) continue;
 
@@ -1602,7 +1628,7 @@ function BulkEditWizard() {
       }
     }
     return result;
-  }, [selected, modifications, allFields, excludedVariantIds, calcValue, weightContext]);
+  }, [selected, modifications, allFields, excludedVariantIds, calcValue, weightContext, sizeCatalog, sizeErrors]);
 
   const changedProductCount = useMemo(() => new Set(changes.map(change => change.productId)).size, [changes]);
   const unchangedProductCount = selected.length - changedProductCount;
@@ -1673,9 +1699,11 @@ function BulkEditWizard() {
     return [...errors];
   }, [selected, modifications, excludedVariantIds, allFields]);
 
+  const priceAudit = useMemo(() => auditExactPrice(selected, excludedVariantIds, modifications, changes), [selected, excludedVariantIds, modifications, changes]);
+  const sizeBatchError = useMemo(() => sizeBatchProblem(changes), [changes]);
   const conflictingRows = hasDuplicateChanges(changes);
   const canConfigure = selected.length > 0 && selected.length <= productsPerEdit && (step !== 1 || !selectionBlocked);
-  const canPreview = canConfigure && !conflictingRows && modifications.length > 0 && modifications.every((m) => m.value) && titleValidationErrors.length === 0 && inventoryValidationErrors.length === 0;
+  const canPreview = canConfigure && !sizeBatchError && !priceAudit?.blocked && !conflictingRows && modifications.length > 0 && modifications.every(m => isSizePricing(m) || m.value) && sizeErrors.length === 0 && titleValidationErrors.length === 0 && inventoryValidationErrors.length === 0;
 
   // ── Live preview ──
   const livePreview = useMemo(() => changes.slice(0, 10), [changes]);
@@ -1684,12 +1712,12 @@ function BulkEditWizard() {
   const handleExecute = () => setShowConfirmDialog(true);
 
   const confirmExecute = () => {
-    if (step !== 3 || !lockedSelection?.scope || conflictingRows) {
+    if (step !== 3 || !lockedSelection?.scope || conflictingRows || priceAudit?.blocked || sizeBatchError) {
       shopify.toast.show("Select products and review changes before applying", { isError: true });
       return;
     }
-    if (titleValidationErrors.length > 0 || inventoryValidationErrors.length > 0) {
-      shopify.toast.show(titleValidationErrors[0] || inventoryValidationErrors[0], { isError: true });
+    if (sizeErrors.length || titleValidationErrors.length > 0 || inventoryValidationErrors.length > 0) {
+      shopify.toast.show(sizeErrors[0] || titleValidationErrors[0] || inventoryValidationErrors[0], { isError: true });
       return;
     }
     setShowConfirmDialog(false);
@@ -2146,6 +2174,8 @@ function BulkEditWizard() {
 
 
 
+          <s-box padding="base"><SelectedProductsPanel selected={selected} excludedVariantIds={excludedVariantIds} changes={changes} /></s-box>
+
           {/* Modifications */}
           <s-box padding="base">
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: "12px", flexWrap: "wrap", gap: "8px" }}>
@@ -2153,7 +2183,10 @@ function BulkEditWizard() {
                 <div style={{ fontWeight: 600, fontSize: "15px", color: "#202223" }}>Modifications</div>
                 <div style={{ fontSize: "12px", color: "#637381" }}>Add one or more field changes to apply to selected products</div>
               </div>
-              <button onClick={() => { addMod(); setActivePreset(null); }} style={{ ...styles.primaryBtn(true), whiteSpace: "nowrap", flexShrink: 0 }}>+ Add Modification</button>
+              <div style={{display:"flex", flexWrap:"wrap", gap:"8px"}}>
+                <button type="button" style={styles.secondaryBtn} onClick={addSizePricing}>Set prices by size</button>
+                <button onClick={() => { addMod(); setActivePreset(null); }} style={{ ...styles.primaryBtn(true), whiteSpace: "nowrap", flexShrink: 0 }}>+ Add Modification</button>
+              </div>
             </div>
 
             {modifications.length === 0 ? (
@@ -2280,6 +2313,9 @@ function BulkEditWizard() {
                       </div>
                     )}
 
+                    {isSizePricing(mod) ? <SizePriceEditor catalog={sizeCatalog} mod={mod}
+                      onOptionChange={key => updateMod(mod.id, "sizeOptionKey", key)}
+                      onPriceChange={(key, raw) => setSizePrice(mod.id, key, raw)} /> :
                     <div className="mod-grid-2col" style={{ display: "grid", gridTemplateColumns: isFindReplace ? "1fr 1fr" : isNumeric ? "1fr 1fr" : "1fr", gap: "12px", marginTop: "12px" }}>
                       <div>
                         <div style={{ fontSize: "13px", fontWeight: 600, marginBottom: "4px" }}>
@@ -2329,10 +2365,10 @@ function BulkEditWizard() {
                           </select>
                         </div>
                       )}
-                    </div>
+                    </div>}
 
-                    {/* Compare-at price option when editing Price */}
-                    {mod.field === "price" && (
+                    {/* Size pricing sets only the reviewed selling prices. */}
+                    {mod.field === "price" && !isSizePricing(mod) && (
                       <div style={{ marginTop: "12px" }}>
                         <div
                           onClick={() => updateMod(mod.id, "_compareAtExpanded", !mod._compareAtExpanded)}
@@ -2393,6 +2429,8 @@ function BulkEditWizard() {
             )}
           </s-box>
 
+          {sizeBatchError && <s-box padding="base"><div role="alert" style={styles.card}>{sizeBatchError}</div></s-box>}
+          {sizeErrors.length > 0 && <s-box padding="base"><div role="status" style={{...styles.card, borderLeft:"3px solid #b98900"}}>{[...new Set(sizeErrors)].join(" ")}</div></s-box>}
           {conflictingRows && <s-box padding="base"><div role="alert" style={{ ...styles.card, borderLeft: "3px solid #d72c0d" }}>Two modifications change the same field on the same item. Remove one before reviewing.</div></s-box>}
           {titleValidationErrors.length > 0 && (
             <s-box padding="base">
@@ -2411,6 +2449,8 @@ function BulkEditWizard() {
               </div>
             </s-box>
           )}
+
+          {priceAudit && <s-box padding="base"><ExactPriceAudit audit={priceAudit} /></s-box>}
 
           {/* Live Preview */}
           {livePreview.length > 0 && (
@@ -2459,7 +2499,7 @@ function BulkEditWizard() {
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "8px" }}>
               <button style={styles.secondaryBtn} onClick={() => setStep(1)}>← Back</button>
               <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" }}>
-                {!canPreview && !conflictingRows && modifications.length > 0 && titleValidationErrors.length === 0 && inventoryValidationErrors.length === 0 && (
+                {!canPreview && !sizeBatchError && !priceAudit?.blocked && !conflictingRows && !sizeErrors.length && modifications.length > 0 && titleValidationErrors.length === 0 && inventoryValidationErrors.length === 0 && (
                   <span style={{ fontSize: "13px", color: "#d72c0d" }}>Enter a value for all modifications</span>
                 )}
                 <button style={{ ...styles.primaryBtn(canPreview), whiteSpace: "nowrap" }} onClick={() => canPreview && setStep(3)} disabled={!canPreview}>
@@ -2505,6 +2545,9 @@ function BulkEditWizard() {
             </s-box>
           )}
 
+          <s-box padding="base"><SelectedProductsPanel selected={selected} excludedVariantIds={excludedVariantIds} changes={changes} /></s-box>
+          {priceAudit && <s-box padding="base"><ExactPriceAudit audit={priceAudit} /></s-box>}
+
           {/* Notice when some selected products have no changes (BUG-029) */}
           {changes.length > 0 && unchangedProductCount > 0 && (
             <s-box padding="base">
@@ -2520,7 +2563,7 @@ function BulkEditWizard() {
           )}
 
           {/* Diagnostic when 0 changes */}
-          {changes.length === 0 && selected.length > 0 && modifications.length > 0 && (
+          {!priceAudit && changes.length === 0 && selected.length > 0 && modifications.length > 0 && (
             <s-box padding="base">
               <div style={{ padding: "16px", backgroundColor: "#fff8e6", border: "1px solid #f5d680", borderRadius: "10px" }}>
                 <div style={{ fontWeight: 700, color: "#916a00", marginBottom: "8px" }}>⚠️ No changes detected</div>
@@ -2558,12 +2601,14 @@ function BulkEditWizard() {
 
           {/* Modifications applied */}
           <s-box padding="base">
-            <div style={{ fontWeight: 600, fontSize: "14px", marginBottom: "8px" }}>Modifications Applied</div>
+            <div style={{ fontWeight: 600, fontSize: "14px", marginBottom: "8px" }}>Modifications to apply</div>
             {modifications.map((mod, idx) => {
               const fd = getFieldDef(mod.field, allFields);
               return (
                 <div key={mod.id} style={{ padding: "10px 14px", marginBottom: "6px", borderRadius: "8px", backgroundColor: "#f6f6f7", fontSize: "14px" }}>
-                  <strong>{idx + 1}.</strong> {fd?.icon} {fd?.label} → {getChangeTypes(mod.field, allFields).find(ct => ct.value === mod.type)?.label}: <strong>{mod.value}</strong>
+                  <strong>{idx + 1}.</strong> {fd?.icon} {fd?.label} → {getChangeTypes(mod.field, allFields).find(ct => ct.value === mod.type)?.label}: <strong>{isSizePricing(mod) ? sizeGroups(sizeCatalog,mod.sizeOptionKey)
+                    .filter(g => Object.hasOwn(mod.sizePrices ?? {}, g.key) && String(mod.sizePrices[g.key]).trim() !== "")
+                    .map(g => `${g.label}: $${mod.sizePrices[g.key]}`).join(" · ") : mod.value}</strong>
                   {mod.type === "find_replace" && <> → <strong>{mod.value2 || "(empty)"}</strong></>}
                   {mod.rounding && mod.rounding !== "none" && <span style={{ color: "#637381" }}> (round to .{mod.rounding === "whole" ? "00" : mod.rounding})</span>}
                 </div>
@@ -2584,7 +2629,7 @@ function BulkEditWizard() {
                 <div style={{ padding: "24px", textAlign: "center", color: "#637381", fontSize: "14px" }}>
                   <div style={{ fontSize: "24px", marginBottom: "8px" }}>⚠️</div>
                   <div style={{ fontWeight: 600 }}>No changes detected</div>
-                  <div style={{ fontSize: "13px" }}>Go back and adjust your settings.</div>
+                  <div style={{ fontSize: "13px" }}>Your selected products are listed above. There are no updates to apply.</div>
                 </div>
               ) : (
                 changes.map((c, i) => (
@@ -2647,7 +2692,7 @@ function BulkEditWizard() {
           )}
 
           {/* Warning — hidden during execution */}
-          {!executionProgress && (
+          {changes.length > 0 && !executionProgress && (
             <s-box padding="base">
               <div style={{ padding: "14px 16px", backgroundColor: "#fef8e8", border: "1px solid #f5d680", borderRadius: "10px" }}>
                 <div style={{ fontWeight: 700, color: "#916a00", marginBottom: "4px" }}>Before you execute</div>
@@ -2665,7 +2710,7 @@ function BulkEditWizard() {
               <button
                 style={{ ...styles.primaryBtn(changes.length > 0 && !executionProgress), backgroundColor: changes.length > 0 && !executionProgress ? "#008060" : "#c4cdd5" }}
                 onClick={handleExecute}
-                disabled={changes.length === 0 || !!executionProgress}
+                disabled={changes.length === 0 || !!executionProgress || !!priceAudit?.blocked}
               >
                 {executionProgress ? `Applying... ${executionProgress.completed}/${executionProgress.total}` : `Apply ${changes.length} Change${changes.length !== 1 ? "s" : ""}`}
               </button>

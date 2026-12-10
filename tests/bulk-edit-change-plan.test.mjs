@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import ts from "typescript";
+import { buildSizeCatalog, sizePriceRows, sizePriceProblem } from "../app/lib/size-pricing.js";
 import { VARIANT_TITLE_FIELD } from "../app/lib/variant-title.js";
 import { VARIANT_INVENTORY_FIELDS } from "../app/lib/variant-inventory.js";
 
@@ -39,7 +40,10 @@ const product = (id, variants = [variant(`v-${id}`)], overrides = {}) => ({
 const mod = (field, value, overrides = {}) => ({ field, value, type: "exact", rounding: "none", ...overrides });
 function plan(overrides = {}) {
   const selected = overrides.selected || [product("p1")];
+  const sizeCatalog = buildSizeCatalog(selected, overrides.excludedVariantIds || new Set());
   const context = {
+    isSizePricing: m => m.type === "by_size" && m.field === "price",
+    sizeCatalog, sizePriceRows, sizeErrors: (overrides.modifications || []).filter(m => m.type === "by_size").map(m => sizePriceProblem(sizeCatalog, m)).filter(Boolean),
     useCallback: fn => fn,
     useMemo: fn => fn(),
     EDITABLE_FIELDS: baseFields,
@@ -51,6 +55,8 @@ function plan(overrides = {}) {
     lockedSelection: { scope: { version: 1, products: selected.map(item => ({ id: item.id, variantIds: item.variants.edges.map(({ node }) => node.id) })) } },
     editName: "Regression edit",
     conflictingRows: false,
+    priceAudit: null,
+    sizeBatchError: null,
     titleValidationErrors: [],
     inventoryValidationErrors: [],
     shopify: { toast: { show: vi.fn() } },
