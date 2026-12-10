@@ -183,6 +183,37 @@ afterEach(() => {
 });
 
 describe("Bulk Edit actual component interactions (synthetic products only)", () => {
+  it("puts Configure modification controls and active inputs before Selected products and keeps the roster on Review", () => {
+    mount();
+    hoodiePrice();
+    change(allCheckbox());
+    clickButton("Continue to Configure →");
+    const expectedTitles = ["Synthetic Hoodie Alpha", "Synthetic Hoodie Beta"];
+    const checkRoster = () => {
+      const roster = mounted.root.findByType(SelectedProductsPanel);
+      expect(roster.findAllByType("h3").map(text)).toEqual(expectedTitles);
+      return roster;
+    };
+    const beforeRoster = (...controls) => {
+      const heading = checkRoster().findByType("h2");
+      const rendered = mounted.root.findAll(node => typeof node.type === "string");
+      for (const control of [button("+ Add Modification"), button("Set prices by size"), ...controls]) {
+        expect(rendered.indexOf(control), "Configure controls must precede Selected products").toBeLessThan(rendered.indexOf(heading));
+      }
+    };
+    expect(text(mounted.root)).toContain("Add a modification to get started");
+    beforeRoster(button("Add Modifications"));
+    addPriceChange("45");
+    const field = mounted.root.find(node => node.type === "select" && node.props.value === "price");
+    const changeType = mounted.root.find(node => node.type === "select" && node.props.value === "exact");
+    const value = mounted.root.find(node => node.type === "input" && node.props.placeholder === "e.g., 29.99");
+    expect(value.props.value).toBe("45");
+    beforeRoster(field, changeType, value);
+    clickButton("Review Changes →");
+    checkRoster();
+    expect(submitted("execute")).toHaveLength(0);
+  });
+
   it("matches $49 siblings even when each first sibling is $58; preview, full Review and outgoing IDs are the same plan", () => {
     mount();
     hoodiePrice();

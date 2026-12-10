@@ -2172,10 +2172,6 @@ function BulkEditWizard() {
             </div>
           </s-box>
 
-
-
-          <s-box padding="base"><SelectedProductsPanel selected={selected} excludedVariantIds={excludedVariantIds} changes={changes} /></s-box>
-
           {/* Modifications */}
           <s-box padding="base">
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: "12px", flexWrap: "wrap", gap: "8px" }}>
@@ -2450,6 +2446,7 @@ function BulkEditWizard() {
             </s-box>
           )}
 
+          <s-box padding="base"><SelectedProductsPanel selected={selected} excludedVariantIds={excludedVariantIds} changes={changes} /></s-box>
           {priceAudit && <s-box padding="base"><ExactPriceAudit audit={priceAudit} /></s-box>}
 
           {/* Live Preview */}
@@ -2661,9 +2658,10 @@ function BulkEditWizard() {
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "12px" }}>
                   <div style={{ fontWeight: 700, fontSize: "15px", color: "#1a3a6b" }}>Applying Changes...</div>
                   <div style={{ fontSize: "14px", fontWeight: 600, color: "#2c6ecb" }}>
-                    {executionProgress.completed} / {executionProgress.total} products
+                    Estimated: {executionProgress.completed} / {executionProgress.total} products
                   </div>
                 </div>
+                <p style={{ fontSize: "13px", margin: "0 0 12px" }}>Keep this tab open until the results appear. You can work in another tab.</p>
                 {/* Progress bar track */}
                 <div style={{ width: "100%", height: "12px", backgroundColor: "#e1e8f0", borderRadius: "6px", overflow: "hidden", position: "relative" }}>
                   <div style={{
@@ -2724,6 +2722,7 @@ function BulkEditWizard() {
                 <div style={{ fontSize: "18px", fontWeight: 700, marginBottom: "8px" }}>Confirm Bulk Update</div>
                 <div style={{ fontSize: "14px", color: "#637381", marginBottom: "20px" }}>
                   You are about to update <strong>{changes.length}</strong> field{changes.length !== 1 ? "s" : ""} across <strong>{changedProductCount}</strong> product{changedProductCount !== 1 ? "s" : ""}. This takes effect immediately.
+                  <p style={{ margin: "8px 0 0" }}>Keep this tab open until the results appear. You can work in another tab.</p>
                 </div>
                 <div style={{ display: "flex", gap: "8px", justifyContent: "flex-end" }}>
                   <button style={styles.secondaryBtn} onClick={() => setShowConfirmDialog(false)}>Cancel</button>
